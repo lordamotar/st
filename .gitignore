@@ -14,7 +14,7 @@ pgdata/
 # Загруженные фото и 3D-модели товаров (хранятся на сервере, не в коде)
 media/
 uploads/
-
+other/
 # Node.js / Next.js (будущий бэкенд и сайт)
 node_modules/
 .next/
