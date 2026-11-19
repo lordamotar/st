@@ -1,0 +1,73 @@
+# Учёт продаж мебели: база данных PostgreSQL + веб-просмотр базы + ежедневный бэкап.
+# Запуск:  docker compose up -d
+# Остановка: docker compose down        (данные сохраняются в томе pgdata)
+# ВНИМАНИЕ: docker compose down -v удалит том с базой целиком.
+
+name: st
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: st-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-st}
+      POSTGRES_USER: ${DB_ADMIN_USER:-st_admin}
+      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:?Заполните DB_ADMIN_PASSWORD в файле .env}
+      # Пароль для пользователя st_app, под которым будет работать бэкенд (сайт).
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Заполните APP_DB_PASSWORD в файле .env}
+      TZ: Asia/Almaty
+      PGTZ: Asia/Almaty
+    ports:
+      # Порт открыт только на этом компьютере, снаружи к базе не подключиться.
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Скрипты из db/init выполняются ОДИН раз, при первом запуске с пустой базой.
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # Просмотр и правка базы в браузере: http://localhost:8080
+  # Система: PostgreSQL, сервер: db, пользователь и пароль из .env.
+  adminer:
+    image: adminer:latest
+    container_name: st-adminer
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${ADMINER_PORT:-8080}:8080"
+    environment:
+      ADMINER_DEFAULT_SERVER: db
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Бэкап раз в сутки в папку ./backups, хранятся последние 14 дней.
+  backup:
+    image: postgres:16-alpine
+    container_name: st-backup
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGDATABASE: ${DB_NAME:-st}
+      PGUSER: ${DB_ADMIN_USER:-st_admin}
+      PGPASSWORD: ${DB_ADMIN_PASSWORD}
+      TZ: Asia/Almaty
+    volumes:
+      - ./backups:/backups
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: >
+      sh -c 'while true; do
+        f=/backups/st_$$(date +%Y-%m-%d_%H%M).dump;
+        pg_dump -Fc -f "$$f" && echo "Бэкап готов: $$f";
+        find /backups -name "*.dump" -mtime +14 -delete;
+        sleep 86400;
+      done'
+
+volumes:
+  pgdata:

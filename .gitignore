@@ -1,0 +1,38 @@
+# Пароли и настройки окружения — никогда не в GitHub
+.env
+.env.*
+!.env.example
+
+# Бэкапы базы: в них ФИО и телефоны клиентов, закупочные цены
+backups/
+*.dump
+*.sql.gz
+
+# Данные Postgres, если когда-нибудь подключите папку вместо тома
+pgdata/
+
+# Загруженные фото и 3D-модели товаров (хранятся на сервере, не в коде)
+media/
+uploads/
+
+# Node.js / Next.js (будущий бэкенд и сайт)
+node_modules/
+.next/
+out/
+dist/
+build/
+coverage/
+*.log
+npm-debug.log*
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Редакторы и система
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
