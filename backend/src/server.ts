@@ -1,7 +1,13 @@
 import Fastify, { type FastifyRequest } from 'fastify';
 import cookie from '@fastify/cookie';
 import staticFiles from '@fastify/static';
+import multipart from '@fastify/multipart';
 import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { unlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import sharp from 'sharp';
 import { withUser } from './db.ts';
 
 // Права доступа здесь не дублируются: их проверяет база (RLS и функции в db/init).
@@ -17,6 +23,16 @@ const app = Fastify({ logger: true });
 await app.register(cookie, { secret: SESSION_SECRET });
 await app.register(staticFiles, { root: fileURLToPath(new URL('../public', import.meta.url)) });
 
+// Фото товаров лежат в папке media/ рядом с проектом (в GitHub не попадают, в бэкап базы тоже — копируйте папку отдельно).
+const MEDIA_DIR = fileURLToPath(new URL('../../media', import.meta.url));
+mkdirSync(MEDIA_DIR, { recursive: true });
+await app.register(staticFiles, {
+  root: MEDIA_DIR, prefix: '/media/', decorateReply: false,
+  setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
+});
+await app.register(multipart, { limits: { fileSize: 10 * 1024 * 1024, files: 1 } });
+const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
 const httpError = (statusCode: number, message: string) => Object.assign(new Error(message), { statusCode });
 
 // Ошибки из базы (RAISE EXCEPTION, проверки) написаны для человека — показываем их как есть.
@@ -24,7 +40,7 @@ const DB_USER_ERRORS: Record<string, number> = {
   P0001: 400, '23514': 400, '22P02': 400, '22007': 400, '22008': 400, '23502': 400, '42501': 403,
 };
 app.setErrorHandler((e: any, req, reply) => {
-  if (e.code === '23505') return reply.code(400).send({ error: 'Такое значение уже занято (логин, телефон или название)' });
+  if (e.code === '23505') return reply.code(400).send({ error: 'Такое значение уже занято (логин, телефон, название, артикул или адрес страницы)' });
   // Отказ RLS или прав на таблицу приходит от Postgres по-английски
   if (e.code === '42501' && /row-level security|permission denied/.test(e.message)) {
     return reply.code(403).send({ error: 'Нет прав на это действие' });
@@ -81,7 +97,7 @@ app.post('/api/logout', async (_req, reply) => {
 });
 
 app.get('/api/me', async (req, reply) => {
-  const [me] = await q(req, `SELECT u.id, u.full_name, u.role, u.city_id, c.name AS city
+  const [me] = await q(req, `SELECT u.id, u.full_name, u.role, u.city_id, c.name AS city, u.orders_scope, u.stock_cities
                              FROM current_app_user() u LEFT JOIN cities c ON c.id = u.city_id`);
   if (!me?.id) {
     reply.clearCookie('sid', { path: '/' });
@@ -95,7 +111,13 @@ app.get('/api/dicts', async (req) => withUser(userId(req), async (c) => ({
   cities: (await c.query('SELECT id, name FROM cities WHERE active ORDER BY name')).rows,
   sources: (await c.query('SELECT id, name FROM sources WHERE active ORDER BY name')).rows,
   payment_methods: (await c.query('SELECT id, name FROM payment_methods WHERE active ORDER BY name')).rows,
-  users: (await c.query('SELECT id, full_name, role, city_id FROM users WHERE active ORDER BY full_name')).rows,
+  delivery_methods: (await c.query('SELECT id, name FROM delivery_methods WHERE active ORDER BY id')).rows,
+  client_cities: (await c.query('SELECT id, name FROM client_cities WHERE active ORDER BY name')).rows,
+  categories: (await c.query('SELECT id, name, slug FROM categories ORDER BY sort_order, name')).rows,
+  // Список коллег нужен только руководителю (выбор ответственного); менеджер получает только себя
+  users: (await c.query(`SELECT id, full_name, role, city_id FROM users
+                         WHERE active AND (is_owner() OR id = current_app_user_id()) ORDER BY full_name`)).rows,
+  discount_pct: Number((await c.query("SELECT setting_num('discount_approval_pct', 10) AS v")).rows[0].v),
 })));
 
 // ---------- Заказы ----------
@@ -116,9 +138,10 @@ app.post('/api/orders', {
   schema: {
     body: {
       type: 'object',
-      required: ['phone', 'first_name', 'source_id', 'payment_method_id', 'items'],
+      required: ['phone', 'first_name', 'source_id', 'payment_method_id', 'delivery_method_id', 'client_city_id', 'items'],
       properties: {
         phone: str, first_name: str, last_name: str, source_id: int, payment_method_id: int,
+        delivery_method_id: int, client_city_id: int,
         order_date: str, comment: str, city_id: int, manager_id: int,
         items: {
           type: 'array', minItems: 1,
@@ -129,11 +152,18 @@ app.post('/api/orders', {
   },
 }, async (req) => {
   const b = req.body as any;
-  const [row] = await q(req, 'SELECT create_order($1, $2, $3, $4, $5, $6::jsonb, coalesce($7::date, current_date), $8, $9, $10) AS id', [
-    b.phone, b.first_name, b.last_name ?? null, b.source_id, b.payment_method_id, JSON.stringify(b.items),
-    b.order_date || null, b.comment ?? null, b.city_id ?? null, b.manager_id ?? null,
-  ]);
-  return row;
+  // Одна транзакция: заказ, способ доставки и город клиента сохраняются вместе или не сохраняются вовсе
+  return withUser(userId(req), async (c) => {
+    const { rows: [row] } = await c.query(
+      'SELECT create_order($1, $2, $3, $4, $5, $6::jsonb, coalesce($7::date, current_date), $8, $9, $10) AS id', [
+        b.phone, b.first_name, b.last_name ?? null, b.source_id, b.payment_method_id, JSON.stringify(b.items),
+        b.order_date || null, b.comment ?? null, b.city_id ?? null, b.manager_id ?? null,
+      ]);
+    await c.query('UPDATE orders SET delivery_method_id = $2 WHERE id = $1', [row.id, b.delivery_method_id]);
+    await c.query('UPDATE clients SET client_city_id = $2 WHERE id = (SELECT client_id FROM orders WHERE id = $1)',
+      [row.id, b.client_city_id]);
+    return row;
+  });
 });
 
 app.post('/api/orders/:id/cancel', {
@@ -149,46 +179,464 @@ app.post('/api/orders/:id/approve', async (req) => {
 });
 
 // ---------- Остатки ----------
-app.get('/api/stock', async (req) => q(req, 'SELECT * FROM v_stock_total ORDER BY product, variant'));
+// Остатки по всем городам + данные для каталога подбора в заказ (категория, цена, цвет, фото)
+app.get('/api/stock', async (req) => q(req, `
+  SELECT s.*, p.category_id, v.color_hex, coalesce(v.retail_price, p.retail_price) AS price,
+         coalesce((SELECT i.url FROM product_images i WHERE i.variant_id = v.id ORDER BY i.sort_order, i.id LIMIT 1),
+                  (SELECT i.url FROM product_images i WHERE i.product_id = p.id
+                   ORDER BY i.variant_id IS NOT NULL, i.sort_order, i.id LIMIT 1)) AS image
+  FROM v_stock_total s
+  JOIN product_variants v ON v.id = s.variant_id
+  JOIN products p ON p.id = s.product_id
+  ORDER BY s.product, v.sort_order, s.variant`));
 
-app.get('/api/stock/:cityId', async (req) =>
-  q(req, `SELECT variant_id, product, variant, sku, retail_price, qty FROM v_stock
-          WHERE city_id = $1 AND qty > 0 ORDER BY product, variant`, [(req.params as any).cityId]));
+// ---------- Клиент по телефону (автозаполнение в мастере заказа) ----------
+// Клиенты: менеджер видит только своих (заведённых им или из видимых ему заказов) — решает база.
+// Счётчики заказов и сумм тоже считаются только по видимым заказам.
+const CLIENT_SELECT = `
+  SELECT c.id, c.phone, c.first_name, c.last_name, c.created_at, s.name AS first_source,
+         c.client_city_id, cc.name AS city, ci.name AS branch_city,
+         u.full_name AS created_by_name,
+         count(o.id) FILTER (WHERE o.status <> 'cancelled') AS orders,
+         coalesce(sum(t.total) FILTER (WHERE o.status <> 'cancelled'), 0) AS spent,
+         max(o.order_date) FILTER (WHERE o.status <> 'cancelled') AS last_order
+  FROM clients c
+  LEFT JOIN cities ci ON ci.id = c.city_id
+  LEFT JOIN client_cities cc ON cc.id = c.client_city_id
+  LEFT JOIN sources s ON s.id = c.first_source_id
+  LEFT JOIN users u ON u.id = c.created_by
+  LEFT JOIN orders o ON o.client_id = c.id
+  LEFT JOIN LATERAL (SELECT sum(i.qty * i.sale_price) AS total FROM order_items i WHERE i.order_id = o.id) t ON true`;
 
-// ---------- Отчёты за месяц ----------
+app.get('/api/clients', async (req) => q(req, `${CLIENT_SELECT}
+  GROUP BY c.id, ci.name, cc.name, s.name, u.full_name
+  ORDER BY max(o.created_at) DESC NULLS LAST, c.id DESC`));
+
+// Проверка номера при создании заказа: есть ли клиент в базе
+app.get('/api/clients/by-phone', {
+  schema: { querystring: { type: 'object', required: ['phone'], properties: { phone: str } } },
+}, async (req) => {
+  const [c] = await q(req, `${CLIENT_SELECT} WHERE c.phone = normalize_phone($1)
+    GROUP BY c.id, ci.name, cc.name, s.name, u.full_name`, [(req.query as any).phone]);
+  return c ?? null;
+});
+
+app.get('/api/clients/:id', async (req) => {
+  const id = (req.params as any).id;
+  return withUser(userId(req), async (c) => {
+    const { rows: [client] } = await c.query(`${CLIENT_SELECT} WHERE c.id = $1 GROUP BY c.id, ci.name, cc.name, s.name, u.full_name`, [id]);
+    if (!client) throw httpError(404, 'Клиент не найден или нет доступа');
+    client.history = (await c.query('SELECT * FROM v_orders WHERE client_id = $1 ORDER BY id DESC', [id])).rows;
+    return client;
+  });
+});
+
+// Имя, фамилию и город правит сотрудник, которому виден клиент; телефон — только руководитель (проверяет база)
+app.post('/api/clients/:id', {
+  schema: {
+    body: {
+      type: 'object', required: ['first_name'],
+      properties: { first_name: str, last_name: { type: ['string', 'null'] }, phone: str, client_city_id: { type: ['integer', 'null'] } },
+    },
+  },
+}, async (req) => {
+  const b = req.body as any;
+  if (!b.first_name.trim()) throw httpError(400, 'Укажите имя клиента');
+  const rows = await q(req, `UPDATE clients SET first_name = $2, last_name = nullif(trim($3), ''), phone = coalesce($4, phone),
+                               client_city_id = CASE WHEN $5 THEN $6 ELSE client_city_id END
+                             WHERE id = $1 RETURNING id`,
+    [(req.params as any).id, b.first_name.trim(), b.last_name ?? '', b.phone ?? null, 'client_city_id' in b, b.client_city_id ?? null]);
+  if (!rows.length) throw httpError(404, 'Клиент не найден или нет доступа');
+  return { ok: true };
+});
+
+// ---------- Справочники (меняет руководитель — проверяет база) ----------
+// Имя таблицы берётся только из этого списка, из запроса — никогда
+const REFS: Record<string, string> = {
+  sources: 'sources', payment_methods: 'payment_methods', delivery_methods: 'delivery_methods', client_cities: 'client_cities',
+};
+const refTable = (req: FastifyRequest) => {
+  const t = REFS[(req.params as any).kind];
+  if (!t) throw httpError(404, 'Нет такого справочника');
+  return t;
+};
+
+app.get('/api/refs/:kind', async (req) => q(req, `SELECT id, name, active FROM ${refTable(req)} ORDER BY active DESC, name`));
+
+app.post('/api/refs/:kind', {
+  schema: { body: { type: 'object', required: ['name'], properties: { name: str } } },
+}, async (req) => {
+  const name = (req.body as any).name.trim();
+  if (!name) throw httpError(400, 'Укажите название');
+  const [row] = await q(req, `INSERT INTO ${refTable(req)} (name) VALUES ($1) RETURNING id`, [name]);
+  return row;
+});
+
+app.post('/api/refs/:kind/:id', {
+  schema: { body: { type: 'object', properties: { name: str, active: { type: 'boolean' } } } },
+}, async (req) => {
+  const b = req.body as any;
+  if (b.name !== undefined && !b.name.trim()) throw httpError(400, 'Укажите название');
+  const rows = await q(req, `UPDATE ${refTable(req)} SET name = coalesce($2, name), active = coalesce($3, active) WHERE id = $1 RETURNING id`,
+    [(req.params as any).id, b.name?.trim() ?? null, b.active ?? null]);
+  if (!rows.length) throw httpError(403, 'Действие доступно только руководителю');
+  return { ok: true };
+});
+
+// ---------- Дашборд за период ----------
 // Менеджер получит только свой город, а маржа у него будет пустой (это решает база).
-app.get('/api/reports', async (req) => {
-  const month = (req.query as any).month || null;
-  const where = `WHERE month = date_trunc('month', coalesce($1::date, current_date))`;
-  return withUser(userId(req), async (c) => ({
-    summary: (await c.query(`SELECT * FROM v_summary_month ${where} ORDER BY revenue DESC`, [month])).rows,
-    managers: (await c.query(`SELECT * FROM v_manager_month ${where} ORDER BY revenue DESC`, [month])).rows,
-    sources: (await c.query(`SELECT * FROM v_sources_month ${where} ORDER BY revenue DESC`, [month])).rows,
-    top: (await c.query(`SELECT * FROM v_top_variants_month ${where} ORDER BY revenue DESC LIMIT 20`, [month])).rows,
-  }));
+const NOT_CANCELLED = "FILTER (WHERE status <> 'cancelled')";
+app.get('/api/dashboard', {
+  schema: {
+    querystring: {
+      type: 'object', required: ['from', 'to'],
+      properties: { from: { type: 'string', format: 'date' }, to: { type: 'string', format: 'date' }, city_id: int },
+    },
+  },
+}, async (req) => {
+  const { from, to, city_id } = req.query as { from: string; to: string; city_id?: number };
+  const p = [from, to, city_id ?? null];
+  const L = `WITH l AS (SELECT * FROM v_sales_lines
+             WHERE order_date BETWEEN $1::date AND $2::date AND ($3::int IS NULL OR city_id = $3))`;
+  return withUser(userId(req), async (c) => {
+    const rows = async (sql: string) => (await c.query(sql, p)).rows;
+    return {
+      // Текущий период и такой же по длине предыдущий — для сравнения
+      kpi: await rows(`
+        WITH p(cur, f, t) AS (VALUES (true, $1::date, $2::date),
+                                     (false, $1::date - ($2::date - $1::date + 1), $1::date - 1))
+        SELECT p.cur,
+               count(DISTINCT l.order_id) ${NOT_CANCELLED} AS orders,
+               coalesce(sum(l.revenue) ${NOT_CANCELLED}, 0) AS revenue,
+               coalesce(sum(l.qty) ${NOT_CANCELLED}, 0)::int AS qty,
+               sum(l.margin) ${NOT_CANCELLED} AS margin,
+               count(DISTINCT l.order_id) FILTER (WHERE status = 'cancelled') AS cancelled,
+               coalesce(sum(l.revenue) FILTER (WHERE status = 'cancelled'), 0) AS cancelled_sum,
+               count(DISTINCT l.order_id) FILTER (WHERE status = 'pending_approval') AS pending
+        FROM p LEFT JOIN v_sales_lines l ON l.order_date BETWEEN p.f AND p.t AND ($3::int IS NULL OR l.city_id = $3)
+        GROUP BY p.cur`),
+      daily: await rows(`${L}
+        SELECT order_date AS day, count(DISTINCT order_id) ${NOT_CANCELLED} AS orders,
+               coalesce(sum(revenue) ${NOT_CANCELLED}, 0) AS revenue,
+               count(DISTINCT order_id) FILTER (WHERE status = 'cancelled') AS cancelled
+        FROM l GROUP BY 1 ORDER BY 1`),
+      sources: await rows(`${L}
+        SELECT source AS name, count(DISTINCT order_id) AS orders, sum(revenue) AS revenue
+        FROM l WHERE status <> 'cancelled' GROUP BY 1 ORDER BY revenue DESC`),
+      products: await rows(`${L}
+        SELECT product || ' — ' || variant AS name, sku, count(DISTINCT order_id) AS orders,
+               sum(qty)::int AS qty, sum(revenue) AS revenue, sum(margin) AS margin
+        FROM l WHERE status <> 'cancelled' GROUP BY 1, 2 ORDER BY revenue DESC LIMIT 10`),
+      cities: await rows(`${L}
+        SELECT city AS name, count(DISTINCT order_id) ${NOT_CANCELLED} AS orders,
+               coalesce(sum(revenue) ${NOT_CANCELLED}, 0) AS revenue, sum(margin) ${NOT_CANCELLED} AS margin,
+               coalesce(sum(revenue) FILTER (WHERE status = 'cancelled'), 0) AS cancelled_sum
+        FROM l GROUP BY 1 ORDER BY revenue DESC`),
+      managers: await rows(`${L}
+        SELECT manager AS name, city, count(DISTINCT order_id) AS total,
+               count(DISTINCT order_id) ${NOT_CANCELLED} AS orders,
+               count(DISTINCT order_id) FILTER (WHERE status = 'cancelled') AS cancelled,
+               coalesce(sum(revenue) FILTER (WHERE status = 'cancelled'), 0) AS cancelled_sum,
+               coalesce(sum(revenue) ${NOT_CANCELLED}, 0) AS revenue, sum(margin) ${NOT_CANCELLED} AS margin
+        FROM l GROUP BY 1, 2 ORDER BY revenue DESC`),
+    };
+  });
+});
+
+// ---------- Товары (ассортимент) ----------
+// Заводят руководитель и менеджеры. Цену после создания меняет только руководитель, закуп виден только ему (решает база).
+const nstr = { type: ['string', 'null'] } as const;
+const nint = { type: ['integer', 'null'], minimum: 1 } as const;
+const bool = { type: 'boolean' } as const;
+const PRODUCT_PROPS = {
+  name: str, slug: str, category_id: int, retail_price: { type: 'number', minimum: 1 },
+  short_description: nstr, description: nstr, attributes: { type: 'object', additionalProperties: str },
+  width_cm: nint, depth_cm: nint, height_cm: nint, model_glb_url: nstr, model_usdz_url: nstr,
+  published: bool, active: bool, sort_order: int, seo_title: nstr, seo_description: nstr,
+};
+const VARIANT_PROPS = {
+  sku: str, name: str, color_hex: nstr, retail_price: { type: ['number', 'null'], minimum: 1 }, active: bool, sort_order: int,
+};
+const COST = { type: ['number', 'null'], minimum: 0 };
+
+// Только разрешённые колонки из тела запроса: [имена, значения]
+function pick(body: Record<string, unknown>, props: object) {
+  const cols = Object.keys(props).filter((k) => k in body);
+  return [cols, cols.map((k) => (k === 'attributes' ? JSON.stringify(body[k]) : body[k]))] as const;
+}
+
+async function setCost(c: import('pg').PoolClient, variantId: number, cost: unknown) {
+  if (cost === undefined || cost === null || cost === '') return;
+  await c.query(`INSERT INTO product_costs (variant_id, valid_from, cost) VALUES ($1, current_date, $2)
+                 ON CONFLICT (variant_id, valid_from) DO UPDATE SET cost = EXCLUDED.cost`, [variantId, cost]);
+}
+
+app.get('/api/products', async (req) => q(req, `
+  SELECT p.id, p.name, p.slug, p.category_id, c.name AS category, p.retail_price, p.published, p.active,
+         (SELECT count(*) FROM product_variants v WHERE v.product_id = p.id AND v.active)::int AS variants,
+         (SELECT i.url FROM product_images i WHERE i.product_id = p.id ORDER BY i.sort_order, i.id LIMIT 1) AS image,
+         (SELECT coalesce(sum(m.qty), 0) FROM stock_movements m JOIN product_variants v ON v.id = m.variant_id
+          WHERE v.product_id = p.id)::int AS stock
+  FROM products p JOIN categories c ON c.id = p.category_id
+  ORDER BY p.active DESC, c.sort_order, p.sort_order, p.name`));
+
+app.get('/api/products/:id', async (req) => {
+  const id = (req.params as any).id;
+  return withUser(userId(req), async (c) => {
+    const { rows: [product] } = await c.query('SELECT * FROM products WHERE id = $1', [id]);
+    if (!product) throw httpError(404, 'Товар не найден');
+    product.variants = (await c.query(`
+      SELECT v.*, (SELECT pc.cost FROM product_costs pc WHERE pc.variant_id = v.id ORDER BY pc.valid_from DESC LIMIT 1) AS cost
+      FROM product_variants v WHERE v.product_id = $1 ORDER BY v.sort_order, v.id`, [id])).rows;
+    product.images = (await c.query(
+      'SELECT id, variant_id, url, alt, sort_order FROM product_images WHERE product_id = $1 ORDER BY sort_order, id', [id])).rows;
+    return product;
+  });
+});
+
+app.post('/api/products', {
+  schema: {
+    body: {
+      type: 'object', required: ['name', 'slug', 'category_id', 'retail_price', 'variants'],
+      properties: {
+        ...PRODUCT_PROPS,
+        variants: { type: 'array', minItems: 1, items: { type: 'object', required: ['sku', 'name'], properties: { ...VARIANT_PROPS, cost: COST } } },
+      },
+    },
+  },
+}, async (req) => {
+  const b = req.body as any;
+  return withUser(userId(req), async (c) => {
+    const [cols, vals] = pick(b, PRODUCT_PROPS);
+    const { rows: [p] } = await c.query(
+      `INSERT INTO products (${cols.join(', ')}) VALUES (${cols.map((_, i) => '$' + (i + 1)).join(', ')}) RETURNING id`, vals);
+    for (const v of b.variants) {
+      const [vc, vv] = pick(v, VARIANT_PROPS);
+      const { rows: [nv] } = await c.query(
+        `INSERT INTO product_variants (product_id, ${vc.join(', ')}) VALUES ($1, ${vc.map((_, i) => '$' + (i + 2)).join(', ')}) RETURNING id`,
+        [p.id, ...vv]);
+      await setCost(c, nv.id, v.cost);
+    }
+    return p;
+  });
+});
+
+app.post('/api/products/:id', { schema: { body: { type: 'object', properties: PRODUCT_PROPS } } }, async (req) => {
+  const [cols, vals] = pick(req.body as any, PRODUCT_PROPS);
+  if (!cols.length) return { ok: true };
+  const rows = await q(req, `UPDATE products SET ${cols.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1 RETURNING id`,
+    [(req.params as any).id, ...vals]);
+  if (!rows.length) throw httpError(404, 'Товар не найден');
+  return { ok: true };
+});
+
+app.post('/api/products/:id/variants', {
+  schema: { body: { type: 'object', required: ['sku', 'name'], properties: { ...VARIANT_PROPS, cost: COST } } },
+}, async (req) => {
+  const b = req.body as any;
+  return withUser(userId(req), async (c) => {
+    const [cols, vals] = pick(b, VARIANT_PROPS);
+    const { rows: [v] } = await c.query(
+      `INSERT INTO product_variants (product_id, ${cols.join(', ')}) VALUES ($1, ${cols.map((_, i) => '$' + (i + 2)).join(', ')}) RETURNING id`,
+      [(req.params as any).id, ...vals]);
+    await setCost(c, v.id, b.cost);
+    return v;
+  });
+});
+
+app.post('/api/variants/:id', {
+  schema: { body: { type: 'object', properties: { ...VARIANT_PROPS, cost: COST } } },
+}, async (req) => {
+  const b = req.body as any;
+  const id = (req.params as any).id;
+  return withUser(userId(req), async (c) => {
+    const [cols, vals] = pick(b, VARIANT_PROPS);
+    if (cols.length) {
+      const { rowCount } = await c.query(
+        `UPDATE product_variants SET ${cols.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1`, [id, ...vals]);
+      if (!rowCount) throw httpError(404, 'Вариант не найден');
+    }
+    await setCost(c, Number(id), b.cost);
+    return { ok: true };
+  });
+});
+
+app.post('/api/categories', {
+  schema: { body: { type: 'object', required: ['name', 'slug'], properties: { name: str, slug: str } } },
+}, async (req) => {
+  const b = req.body as any;
+  const [row] = await q(req, `INSERT INTO categories (name, slug, sort_order)
+                              VALUES ($1, $2, (SELECT coalesce(max(sort_order), 0) + 1 FROM categories)) RETURNING id`,
+    [b.name.trim(), b.slug]);
+  return row;
+});
+
+// ---------- Фото товаров ----------
+// Любое фото сразу переводится в WebP: поворот по EXIF, не больше 2000 px по длинной стороне,
+// данные камеры и геолокация удаляются. Оригинал не хранится. Имя файла случайное, тип задаём сами —
+// из загрузки нельзя подложить страницу или скрипт, а «не картинку» sharp просто не прочитает.
+app.post('/api/products/:id/images', async (req) => {
+  userId(req);
+  const variantId = (req.query as any).variant_id || null;
+  const file = await req.file();
+  if (!file) throw httpError(400, 'Выберите файл');
+  if (!IMAGE_TYPES.has(file.mimetype)) { file.file.resume(); throw httpError(400, 'Можно загрузить только JPG, PNG или WebP'); }
+  const tooBig = () => httpError(400, 'Файл больше 10 МБ');
+  const buf = await file.toBuffer().catch((e) => { throw e.code === 'FST_REQ_FILE_TOO_LARGE' ? tooBig() : e; });
+  if (file.file.truncated) throw tooBig(); // плагин может не отклонить, а обрезать большой файл
+  const name = `${randomUUID()}.webp`;
+  const path = join(MEDIA_DIR, name);
+  try {
+    await sharp(buf)
+      .rotate()
+      .resize({ width: 2000, height: 2000, fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: 82 })
+      .toFile(path)
+      .catch(() => { throw httpError(400, 'Файл повреждён или это не изображение'); });
+    const [img] = await q(req, `
+      INSERT INTO product_images (product_id, variant_id, url, alt, sort_order)
+      VALUES ($1, $2, $3, (SELECT name FROM products WHERE id = $1),
+              (SELECT coalesce(max(sort_order), -1) + 1 FROM product_images WHERE product_id = $1))
+      RETURNING id, variant_id, url, sort_order`, [(req.params as any).id, variantId, '/media/' + name]);
+    return img;
+  } catch (e) {
+    await unlink(path).catch(() => {});
+    throw e;
+  }
+});
+
+app.post('/api/images/:id/delete', async (req) => {
+  const [img] = await q(req, 'DELETE FROM product_images WHERE id = $1 RETURNING url', [(req.params as any).id]);
+  if (!img) throw httpError(404, 'Фото не найдено');
+  if (img.url.startsWith('/media/')) await unlink(join(MEDIA_DIR, img.url.slice('/media/'.length).replace(/[\\/]/g, ''))).catch(() => {});
+  return { ok: true };
+});
+
+app.post('/api/images/:id/main', async (req) => {
+  const rows = await q(req, `UPDATE product_images SET sort_order = (
+                               SELECT min(sort_order) - 1 FROM product_images
+                               WHERE product_id = (SELECT product_id FROM product_images WHERE id = $1))
+                             WHERE id = $1 RETURNING id`, [(req.params as any).id]);
+  if (!rows.length) throw httpError(404, 'Фото не найдено');
+  return { ok: true };
+});
+
+// ---------- Склад: поступление, списание, перемещение, инвентаризация (только руководитель — проверяет база) ----------
+const posInt = { type: 'integer', minimum: 1 } as const;
+
+app.post('/api/stock/receipt', {
+  schema: {
+    body: {
+      type: 'object', required: ['city_id', 'items'],
+      properties: {
+        city_id: int, comment: str,
+        items: { type: 'array', minItems: 1, items: { type: 'object', required: ['variant_id', 'qty'], properties: { variant_id: int, qty: posInt } } },
+      },
+    },
+  },
+}, async (req) => {
+  const b = req.body as any;
+  await withUser(userId(req), async (c) => {
+    for (const it of b.items) await c.query('SELECT add_receipt($1, $2, $3, $4)', [b.city_id, it.variant_id, it.qty, b.comment || null]);
+  });
+  return { ok: true };
+});
+
+app.post('/api/stock/writeoff', {
+  schema: { body: { type: 'object', required: ['city_id', 'variant_id', 'qty', 'reason'], properties: { city_id: int, variant_id: int, qty: posInt, reason: str } } },
+}, async (req) => {
+  const b = req.body as any;
+  await q(req, 'SELECT write_off($1, $2, $3, $4)', [b.city_id, b.variant_id, b.qty, b.reason]);
+  return { ok: true };
+});
+
+app.post('/api/stock/transfer', {
+  schema: {
+    body: {
+      type: 'object', required: ['from_city_id', 'to_city_id', 'variant_id', 'qty'],
+      properties: { from_city_id: int, to_city_id: int, variant_id: int, qty: posInt, comment: str },
+    },
+  },
+}, async (req) => {
+  const b = req.body as any;
+  await q(req, 'SELECT transfer_stock($1, $2, $3, $4, $5)', [b.from_city_id, b.to_city_id, b.variant_id, b.qty, b.comment || null]);
+  return { ok: true };
+});
+
+app.post('/api/stock/count', {
+  schema: {
+    body: { type: 'object', required: ['city_id', 'variant_id', 'actual'], properties: { city_id: int, variant_id: int, actual: { type: 'integer', minimum: 0 }, comment: str } },
+  },
+}, async (req) => {
+  const b = req.body as any;
+  const [r] = await q(req, "SELECT set_stock_after_count($1, $2, $3, coalesce($4, 'Инвентаризация')) AS diff",
+    [b.city_id, b.variant_id, b.actual, b.comment || null]);
+  return r;
+});
+
+// Журнал движений склада: видят все сотрудники
+app.get('/api/movements', {
+  schema: {
+    querystring: {
+      type: 'object', required: ['from', 'to'],
+      properties: { from: { type: 'string', format: 'date' }, to: { type: 'string', format: 'date' }, city_id: int },
+    },
+  },
+}, async (req) => {
+  const { from, to, city_id } = req.query as any;
+  return q(req, `
+    SELECT m.id, m.moved_at, m.type, m.qty, m.comment, c.name AS city, p.name AS product, v.name AS variant, v.sku,
+           u.full_name AS user_name
+    FROM stock_movements m
+    JOIN cities c ON c.id = m.city_id
+    JOIN product_variants v ON v.id = m.variant_id
+    JOIN products p ON p.id = v.product_id
+    LEFT JOIN users u ON u.id = m.created_by
+    WHERE m.moved_at >= $1::date AND m.moved_at < $2::date + 1 AND ($3::int IS NULL OR m.city_id = $3)
+    ORDER BY m.id DESC LIMIT 1000`, [from, to, city_id ?? null]);
 });
 
 // ---------- Сотрудники (только руководитель: база не даст менеджеру ничего изменить) ----------
 app.get('/api/users', async (req) =>
-  q(req, `SELECT u.id, u.full_name, u.phone, u.role, u.city_id, c.name AS city, u.active, l.login
+  q(req, `SELECT u.id, u.full_name, u.phone, u.role, u.city_id, c.name AS city, u.active, l.login,
+                 u.orders_scope, u.stock_cities
           FROM users u LEFT JOIN cities c ON c.id = u.city_id LEFT JOIN user_logins l ON l.user_id = u.id
+          WHERE is_owner() OR u.id = current_app_user_id()
           ORDER BY u.active DESC, u.full_name`));
 
 const loginBody = { login: str, password: str };
+// stock_cities — города, чьи остатки менеджер видит кроме своего (свой виден всегда)
+const scopeBody = {
+  orders_scope: { enum: ['own', 'city', 'all'] },
+  stock_cities: { type: 'array', items: int, uniqueItems: true },
+};
+
+// Уровни доступа менеджера (менять может только руководитель — проверяет база)
+app.post('/api/users/:id/access', {
+  schema: { body: { type: 'object', required: ['orders_scope', 'stock_cities'], properties: scopeBody } },
+}, async (req) => {
+  const b = req.body as any;
+  const rows = await q(req, 'UPDATE users SET orders_scope = $2, stock_cities = $3 WHERE id = $1 RETURNING id',
+    [(req.params as any).id, b.orders_scope, b.stock_cities]);
+  if (!rows.length) throw httpError(403, 'Действие доступно только руководителю');
+  return { ok: true };
+});
 
 app.post('/api/users', {
   schema: {
     body: {
       type: 'object', required: ['full_name', 'role', 'login', 'password'],
-      properties: { full_name: str, phone: str, role: { enum: ['owner', 'manager'] }, city_id: int, ...loginBody },
+      properties: { full_name: str, phone: str, role: { enum: ['owner', 'manager'] }, city_id: int, ...loginBody, ...scopeBody },
     },
   },
 }, async (req) => {
   const b = req.body as any;
   return withUser(userId(req), async (c) => {
     const { rows: [u] } = await c.query(
-      'INSERT INTO users (full_name, phone, role, city_id) VALUES ($1, $2, $3, $4) RETURNING id',
-      [b.full_name.trim(), b.phone || null, b.role, b.role === 'manager' ? b.city_id ?? null : null]);
+      `INSERT INTO users (full_name, phone, role, city_id, orders_scope, stock_cities)
+       VALUES ($1, $2, $3, $4, coalesce($5, 'own'), coalesce($6::int[], '{}')) RETURNING id`,
+      [b.full_name.trim(), b.phone || null, b.role, b.role === 'manager' ? b.city_id ?? null : null,
+        b.orders_scope ?? null, b.stock_cities ?? null]);
     await c.query('SELECT set_login($1, $2, $3)', [u.id, b.login, b.password]);
     return u;
   });
@@ -214,5 +662,13 @@ app.post('/api/users/:id/active', {
 app.get('/health', async () => withUser(null, async (c) => (await c.query('SELECT 1 AS ok')).rows[0]));
 
 app.get('/api/catalog', async () => withUser(null, async (c) => (await c.query('SELECT * FROM v_catalog')).rows));
+
+// Первый вход руководителя из .env (только если у руководителя ещё нет логина)
+const { OWNER_LOGIN, OWNER_PASSWORD } = process.env;
+if (OWNER_LOGIN && OWNER_PASSWORD) {
+  const [{ created }] = await withUser(null, async (c) =>
+    (await c.query('SELECT ensure_owner_login($1, $2) AS created', [OWNER_LOGIN, OWNER_PASSWORD])).rows);
+  if (created) app.log.info(`Создан вход руководителя из .env: ${OWNER_LOGIN}`);
+}
 
 await app.listen({ port: Number(process.env.PORT ?? 3000), host: '127.0.0.1' });
