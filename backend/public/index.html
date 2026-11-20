@@ -4,25 +4,34 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Учёт продаж</title>
+  <meta name="robots" content="noindex, nofollow">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/crm/style.css">
   <!-- Графики дашборда. Без интернета дашборд покажет только таблицы. -->
   <script src="https://cdn.jsdelivr.net/npm/apexcharts@3.54.1/dist/apexcharts.min.js"></script>
 </head>
 <body>
-  <div class="app">
-    <div class="topbar" id="top" hidden>
-      <nav class="nav-tabs" id="nav"></nav>
-      <div class="who"><span id="who"></span> <button class="btn btn-sm" id="logout">Выйти</button></div>
+  <div class="app" id="app">
+    <aside class="side" id="top" hidden>
+      <div class="side-head">
+        <button type="button" class="side-toggle" id="side-toggle" title="Свернуть меню" aria-label="Свернуть меню">☰</button>
+        <span class="side-title">Учёт продаж</span>
+      </div>
+      <nav class="side-nav" id="nav"></nav>
+      <div class="side-foot"><div class="who" id="who"></div><button class="btn btn-sm" id="logout">🚪 <span>Выйти</span></button></div>
+    </aside>
+    <div class="side-bg" id="side-bg"></div>
+    <div class="content">
+      <button type="button" class="btn burger" id="burger" aria-label="Открыть меню" hidden>☰ Меню</button>
+      <main id="main"></main>
     </div>
-    <main id="main"></main>
   </div>
   <div class="modal-bg" id="modal-bg"><div class="modal" id="modal"></div></div>
   <!-- Каталог подбора товара открывается поверх мастера заказа -->
   <div class="modal-bg catalog-bg" id="cat-bg"><div class="modal catalog" id="cat"></div></div>
   <div class="toasts" id="toasts"></div>
-  <script src="/app.js"></script>
+  <script src="/crm/app.js"></script>
 </body>
 </html>

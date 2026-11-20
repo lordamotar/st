@@ -9,6 +9,7 @@ import { unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import sharp from 'sharp';
 import { withUser } from './db.ts';
+import { registerSite } from './site/site.ts';
 
 // Права доступа здесь не дублируются: их проверяет база (RLS и функции в db/init).
 // Бэкенд только узнаёт, кто вошёл, и передаёт это базе через app.user_id.
@@ -21,7 +22,11 @@ const SESSION_DAYS = 14;
 
 const app = Fastify({ logger: true });
 await app.register(cookie, { secret: SESSION_SECRET });
-await app.register(staticFiles, { root: fileURLToPath(new URL('../public', import.meta.url)) });
+// Программа для сотрудников — /crm/, публичный сайт — всё остальное (src/site)
+await app.register(staticFiles, { root: fileURLToPath(new URL('../public', import.meta.url)), prefix: '/crm/' });
+await app.register(staticFiles, {
+  root: fileURLToPath(new URL('../site', import.meta.url)), prefix: '/assets/', decorateReply: false, maxAge: '7d', immutable: true,
+});
 
 // Фото товаров лежат в папке media/ рядом с проектом (в GitHub не попадают, в бэкап базы тоже — копируйте папку отдельно).
 const MEDIA_DIR = fileURLToPath(new URL('../../media', import.meta.url));
@@ -31,6 +36,7 @@ await app.register(staticFiles, {
   setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
 });
 await app.register(multipart, { limits: { fileSize: 10 * 1024 * 1024, files: 1 } });
+await registerSite(app);
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 const httpError = (statusCode: number, message: string) => Object.assign(new Error(message), { statusCode });
@@ -69,6 +75,7 @@ const q = (req: FastifyRequest, sql: string, params: unknown[] = []) =>
 const loginFails = new Map<string, { n: number; until: number }>();
 
 const str = { type: 'string' } as const;
+const nstrS = { type: ['string', 'null'] } as const;
 const int = { type: 'integer' } as const;
 
 app.post('/api/login', {
@@ -112,7 +119,9 @@ app.get('/api/dicts', async (req) => withUser(userId(req), async (c) => ({
   sources: (await c.query('SELECT id, name FROM sources WHERE active ORDER BY name')).rows,
   payment_methods: (await c.query('SELECT id, name FROM payment_methods WHERE active ORDER BY name')).rows,
   delivery_methods: (await c.query('SELECT id, name FROM delivery_methods WHERE active ORDER BY id')).rows,
-  client_cities: (await c.query('SELECT id, name FROM client_cities WHERE active ORDER BY name')).rows,
+  regions: (await c.query('SELECT id, name, is_city FROM regions ORDER BY sort_order, name')).rows,
+  // Подсказки для поля «Населённый пункт»; новые добавляются сами при оформлении заказа
+  settlements: (await c.query('SELECT id, name, region_id FROM client_cities WHERE active AND region_id IS NOT NULL ORDER BY name')).rows,
   categories: (await c.query('SELECT id, name, slug FROM categories ORDER BY sort_order, name')).rows,
   // Список коллег нужен только руководителю (выбор ответственного); менеджер получает только себя
   users: (await c.query(`SELECT id, full_name, role, city_id FROM users
@@ -138,10 +147,10 @@ app.post('/api/orders', {
   schema: {
     body: {
       type: 'object',
-      required: ['phone', 'first_name', 'source_id', 'payment_method_id', 'delivery_method_id', 'client_city_id', 'items'],
+      required: ['phone', 'first_name', 'source_id', 'payment_method_id', 'delivery_method_id', 'region_id', 'items'],
       properties: {
         phone: str, first_name: str, last_name: str, source_id: int, payment_method_id: int,
-        delivery_method_id: int, client_city_id: int,
+        delivery_method_id: int, region_id: int, settlement: str, lead_id: int,
         order_date: str, comment: str, city_id: int, manager_id: int,
         items: {
           type: 'array', minItems: 1,
@@ -152,7 +161,7 @@ app.post('/api/orders', {
   },
 }, async (req) => {
   const b = req.body as any;
-  // Одна транзакция: заказ, способ доставки и город клиента сохраняются вместе или не сохраняются вовсе
+  // Одна транзакция: заказ, доставка, адрес клиента и отметка в заявке сохраняются вместе или не сохраняются вовсе
   return withUser(userId(req), async (c) => {
     const { rows: [row] } = await c.query(
       'SELECT create_order($1, $2, $3, $4, $5, $6::jsonb, coalesce($7::date, current_date), $8, $9, $10) AS id', [
@@ -160,8 +169,12 @@ app.post('/api/orders', {
         b.order_date || null, b.comment ?? null, b.city_id ?? null, b.manager_id ?? null,
       ]);
     await c.query('UPDATE orders SET delivery_method_id = $2 WHERE id = $1', [row.id, b.delivery_method_id]);
-    await c.query('UPDATE clients SET client_city_id = $2 WHERE id = (SELECT client_id FROM orders WHERE id = $1)',
-      [row.id, b.client_city_id]);
+    await c.query(`UPDATE clients SET region_id = $2, client_city_id = settlement_id($2, $3)
+                   WHERE id = (SELECT client_id FROM orders WHERE id = $1)`, [row.id, b.region_id, b.settlement ?? null]);
+    if (b.lead_id) {
+      const done = await c.query(`UPDATE leads SET order_id = $2, status = 'done' WHERE id = $1 AND order_id IS NULL RETURNING id`, [b.lead_id, row.id]);
+      if (!done.rowCount) throw httpError(400, 'По этой заявке заказ уже оформлен');
+    }
     return row;
   });
 });
@@ -195,7 +208,7 @@ app.get('/api/stock', async (req) => q(req, `
 // Счётчики заказов и сумм тоже считаются только по видимым заказам.
 const CLIENT_SELECT = `
   SELECT c.id, c.phone, c.first_name, c.last_name, c.created_at, s.name AS first_source,
-         c.client_city_id, cc.name AS city, ci.name AS branch_city,
+         c.client_city_id, c.region_id, cc.name AS settlement, nullif(concat_ws(', ', cc.name, r.name), '') AS city, ci.name AS branch_city,
          u.full_name AS created_by_name,
          count(o.id) FILTER (WHERE o.status <> 'cancelled') AS orders,
          coalesce(sum(t.total) FILTER (WHERE o.status <> 'cancelled'), 0) AS spent,
@@ -203,13 +216,14 @@ const CLIENT_SELECT = `
   FROM clients c
   LEFT JOIN cities ci ON ci.id = c.city_id
   LEFT JOIN client_cities cc ON cc.id = c.client_city_id
+  LEFT JOIN regions r ON r.id = c.region_id
   LEFT JOIN sources s ON s.id = c.first_source_id
   LEFT JOIN users u ON u.id = c.created_by
   LEFT JOIN orders o ON o.client_id = c.id
   LEFT JOIN LATERAL (SELECT sum(i.qty * i.sale_price) AS total FROM order_items i WHERE i.order_id = o.id) t ON true`;
 
 app.get('/api/clients', async (req) => q(req, `${CLIENT_SELECT}
-  GROUP BY c.id, ci.name, cc.name, s.name, u.full_name
+  GROUP BY c.id, ci.name, cc.name, r.name, s.name, u.full_name
   ORDER BY max(o.created_at) DESC NULLS LAST, c.id DESC`));
 
 // Проверка номера при создании заказа: есть ли клиент в базе
@@ -217,14 +231,14 @@ app.get('/api/clients/by-phone', {
   schema: { querystring: { type: 'object', required: ['phone'], properties: { phone: str } } },
 }, async (req) => {
   const [c] = await q(req, `${CLIENT_SELECT} WHERE c.phone = normalize_phone($1)
-    GROUP BY c.id, ci.name, cc.name, s.name, u.full_name`, [(req.query as any).phone]);
+    GROUP BY c.id, ci.name, cc.name, r.name, s.name, u.full_name`, [(req.query as any).phone]);
   return c ?? null;
 });
 
 app.get('/api/clients/:id', async (req) => {
   const id = (req.params as any).id;
   return withUser(userId(req), async (c) => {
-    const { rows: [client] } = await c.query(`${CLIENT_SELECT} WHERE c.id = $1 GROUP BY c.id, ci.name, cc.name, s.name, u.full_name`, [id]);
+    const { rows: [client] } = await c.query(`${CLIENT_SELECT} WHERE c.id = $1 GROUP BY c.id, ci.name, cc.name, r.name, s.name, u.full_name`, [id]);
     if (!client) throw httpError(404, 'Клиент не найден или нет доступа');
     client.history = (await c.query('SELECT * FROM v_orders WHERE client_id = $1 ORDER BY id DESC', [id])).rows;
     return client;
@@ -236,16 +250,17 @@ app.post('/api/clients/:id', {
   schema: {
     body: {
       type: 'object', required: ['first_name'],
-      properties: { first_name: str, last_name: { type: ['string', 'null'] }, phone: str, client_city_id: { type: ['integer', 'null'] } },
+      properties: { first_name: str, last_name: { type: ['string', 'null'] }, phone: str, region_id: { type: ['integer', 'null'] }, settlement: nstrS },
     },
   },
 }, async (req) => {
   const b = req.body as any;
   if (!b.first_name.trim()) throw httpError(400, 'Укажите имя клиента');
   const rows = await q(req, `UPDATE clients SET first_name = $2, last_name = nullif(trim($3), ''), phone = coalesce($4, phone),
-                               client_city_id = CASE WHEN $5 THEN $6 ELSE client_city_id END
+                               region_id = CASE WHEN $5 THEN $6 ELSE region_id END,
+                               client_city_id = CASE WHEN $5 THEN settlement_id($6, $7) ELSE client_city_id END
                              WHERE id = $1 RETURNING id`,
-    [(req.params as any).id, b.first_name.trim(), b.last_name ?? '', b.phone ?? null, 'client_city_id' in b, b.client_city_id ?? null]);
+    [(req.params as any).id, b.first_name.trim(), b.last_name ?? '', b.phone ?? null, 'region_id' in b, b.region_id ?? null, b.settlement ?? null]);
   if (!rows.length) throw httpError(404, 'Клиент не найден или нет доступа');
   return { ok: true };
 });
@@ -353,16 +368,19 @@ const PRODUCT_PROPS = {
   short_description: nstr, description: nstr, attributes: { type: 'object', additionalProperties: str },
   width_cm: nint, depth_cm: nint, height_cm: nint, model_glb_url: nstr, model_usdz_url: nstr,
   published: bool, active: bool, sort_order: int, seo_title: nstr, seo_description: nstr,
+  // Казахская версия сайта; пусто — сайт покажет русский текст
+  name_kk: nstr, short_description_kk: nstr, description_kk: nstr, attributes_kk: { type: 'object', additionalProperties: str },
+  seo_title_kk: nstr, seo_description_kk: nstr,
 };
 const VARIANT_PROPS = {
-  sku: str, name: str, color_hex: nstr, retail_price: { type: ['number', 'null'], minimum: 1 }, active: bool, sort_order: int,
+  sku: str, name: str, name_kk: nstr, color_hex: nstr, retail_price: { type: ['number', 'null'], minimum: 1 }, active: bool, sort_order: int,
 };
 const COST = { type: ['number', 'null'], minimum: 0 };
 
 // Только разрешённые колонки из тела запроса: [имена, значения]
 function pick(body: Record<string, unknown>, props: object) {
   const cols = Object.keys(props).filter((k) => k in body);
-  return [cols, cols.map((k) => (k === 'attributes' ? JSON.stringify(body[k]) : body[k]))] as const;
+  return [cols, cols.map((k) => (k.startsWith('attributes') ? JSON.stringify(body[k]) : body[k]))] as const;
 }
 
 async function setCost(c: import('pg').PoolClient, variantId: number, cost: unknown) {
@@ -654,6 +672,100 @@ app.post('/api/users/:id/active', {
   schema: { body: { type: 'object', required: ['active'], properties: { active: { type: 'boolean' } } } },
 }, async (req) => {
   const rows = await q(req, 'UPDATE users SET active = $2 WHERE id = $1 RETURNING id', [(req.params as any).id, (req.body as any).active]);
+  if (!rows.length) throw httpError(403, 'Действие доступно только руководителю');
+  return { ok: true };
+});
+
+// ---------- Заявки с сайта ----------
+// Кто какие заявки видит, решает база (can_see_lead): руководитель — все, менеджер — своего города.
+app.get('/api/leads', async (req) => q(req, `
+  SELECT l.id, l.created_at, l.name, l.phone, l.message, l.lang, l.page, l.utm, l.status, l.comment, l.updated_at,
+         c.name AS city, l.city_id, p.name AS product, p.slug AS product_slug, v.name AS variant, v.sku, u.full_name AS manager,
+         l.variant_id, l.order_id
+  FROM leads l
+  LEFT JOIN cities c ON c.id = l.city_id
+  LEFT JOIN products p ON p.id = l.product_id
+  LEFT JOIN product_variants v ON v.id = l.variant_id
+  LEFT JOIN users u ON u.id = l.manager_id
+  ORDER BY (l.status = 'new') DESC, l.created_at DESC
+  LIMIT 500`));
+
+// Счётчик новых заявок в меню
+app.get('/api/leads/new-count', async (req) => (await q(req, "SELECT count(*)::int AS n FROM leads WHERE status = 'new'"))[0]);
+
+app.post('/api/leads/:id', {
+  schema: { body: { type: 'object', properties: { status: { enum: ['new', 'in_work', 'done', 'rejected'] }, comment: nstrS } } },
+}, async (req) => {
+  const b = req.body as any;
+  const rows = await q(req, 'UPDATE leads SET status = coalesce($2::lead_status, status), comment = coalesce($3, comment) WHERE id = $1 RETURNING id',
+    [(req.params as any).id, b.status ?? null, b.comment ?? null]);
+  if (!rows.length) throw httpError(404, 'Заявка не найдена');
+  return { ok: true };
+});
+
+// ---------- Филиалы и содержимое сайта (меняет руководитель — проверяет база) ----------
+// Имя таблицы и колонок — только из этого списка. required — что нужно при создании, del — можно удалять.
+const SITE_INFO: Record<string, { cols: string[]; extra?: string; order: string; required?: string[]; del?: boolean }> = {
+  cities: {
+    cols: ['name', 'active', 'on_site', 'slug', 'name_kk', 'name_in', 'name_kk_in', 'address', 'address_kk', 'phone',
+      'whatsapp', 'opening_hours', 'lat', 'lng', 'map_url'],
+    // Сколько товара на складе: выключить филиал с остатками база не даст
+    extra: '(SELECT coalesce(sum(m.qty), 0) FROM stock_movements m WHERE m.city_id = cities.id)::int AS stock',
+    order: 'active DESC, id', required: ['name'],
+  },
+  categories: { cols: ['name', 'name_kk', 'intro', 'intro_kk'], order: 'sort_order, name' },
+  pages: {
+    cols: ['slug', 'title', 'title_kk', 'body', 'body_kk', 'seo_title', 'seo_title_kk', 'seo_description', 'seo_description_kk',
+      'published', 'in_footer', 'sort_order'],
+    extra: 'system', order: 'sort_order, id', required: ['slug', 'title'], del: true,
+  },
+  faq: {
+    cols: ['page_id', 'question', 'answer', 'question_kk', 'answer_kk', 'published', 'sort_order'],
+    order: 'page_id NULLS FIRST, sort_order, id', required: ['question', 'answer'], del: true,
+  },
+};
+const siteInfo = (req: FastifyRequest) => {
+  const kind = (req.params as any).kind;
+  if (!Object.hasOwn(SITE_INFO, kind)) throw httpError(404, 'Нет такого раздела');
+  return [kind, SITE_INFO[kind]] as const;
+};
+// Пустая строка = пусто в базе; значения только простых типов
+const siteValues = (body: Record<string, unknown>, cols: string[]) => cols.map((k) => {
+  const v = body[k];
+  if (v !== null && !['string', 'number', 'boolean'].includes(typeof v)) throw httpError(400, `Неверное значение поля ${k}`);
+  return typeof v === 'string' && !v.trim() ? null : v;
+});
+app.get('/api/site-info/:kind', async (req) => {
+  const [kind, t] = siteInfo(req);
+  return q(req, `SELECT id, ${t.cols.join(', ')}${t.extra ? ', ' + t.extra : ''} FROM ${kind} ORDER BY ${t.order}`);
+});
+app.post('/api/site-info/:kind', async (req) => {
+  const [kind, t] = siteInfo(req);
+  if (!t.required) throw httpError(404, 'Здесь нельзя добавлять');
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  // Пустые поля не передаём: у колонки останется значение по умолчанию
+  const all = t.cols.filter((k) => k in body);
+  const allVals = siteValues(body, all);
+  const cols = all.filter((_, i) => allVals[i] != null);
+  const vals = allVals.filter((v) => v != null);
+  if (t.required.some((k) => !cols.includes(k))) throw httpError(400, 'Заполните обязательные поля');
+  const [row] = await q(req, `INSERT INTO ${kind} (${cols.join(', ')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING id`, vals);
+  return row;
+});
+app.post('/api/site-info/:kind/:id', async (req) => {
+  const [kind, t] = siteInfo(req);
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const cols = t.cols.filter((k) => k in body);
+  if (!cols.length) return { ok: true };
+  const rows = await q(req, `UPDATE ${kind} SET ${cols.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1 RETURNING id`,
+    [(req.params as any).id, ...siteValues(body, cols)]);
+  if (!rows.length) throw httpError(403, 'Действие доступно только руководителю');
+  return { ok: true };
+});
+app.post('/api/site-info/:kind/:id/delete', async (req) => {
+  const [kind, t] = siteInfo(req);
+  if (!t.del) throw httpError(404, 'Здесь нельзя удалять');
+  const rows = await q(req, `DELETE FROM ${kind} WHERE id = $1 RETURNING id`, [(req.params as any).id]);
   if (!rows.length) throw httpError(403, 'Действие доступно только руководителю');
   return { ok: true };
 });
