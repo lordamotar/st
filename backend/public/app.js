@@ -21,6 +21,18 @@ const clientName = (r) => [r.client_first_name, r.client_last_name].filter(Boole
 let me = null;
 let dicts = null;
 const isOwner = () => me?.role === 'owner';
+// Права по блокам (выдаёт руководитель в «Сотрудники → ⚙️ Доступы»); у руководителя есть все. Проверяет и база.
+const PERMS = {
+  products: ['Товары', 'карточки, фото, цены, категории'],
+  stock: ['Склад', 'поступление, списание, перемещение, инвентаризация'],
+  discounts: ['Скидки', 'подтверждать заказы со скидкой выше порога'],
+  reviews: ['Отзывы', 'публиковать и удалять отзывы'],
+  site: ['Сайт', 'страницы, вопросы-ответы, тексты категорий'],
+  branches: ['Филиалы', 'города, адреса и телефоны салонов'],
+  refs: ['Справочники', 'источники, оплата, доставка, населённые пункты'],
+  purchases: ['Закупки', 'поставщики, приходы, оплаты; видит цены закупа в приходах'],
+};
+const can = (perm) => isOwner() || !!me?.perms?.includes(perm);
 // Видит ли сотрудник чужие заказы и чьи остатки (уровни доступа настраивает руководитель; фильтрует база)
 const seesOthers = () => isOwner() || me.orders_scope !== 'own';
 // Остатки каких городов видны: руководителю все, менеджеру свой (первым) + отмеченные руководителем
@@ -177,7 +189,8 @@ function showLogin(msg = '') {
     <label class="field"><span>Логин</span><input name="login" autocomplete="username" required autofocus></label>
     <label class="field"><span>Пароль</span><input name="password" type="password" autocomplete="current-password" required></label>
     <p class="error">${esc(msg)}</p>
-    <button type="submit" class="btn btn-primary">Войти</button></form>`;
+    <button type="submit" class="btn btn-primary">Войти</button>
+    <button type="button" class="link login-lang" data-lang-toggle>🌐 Қазақша</button></form>`;
   onSubmit($('#f'), async (d) => { await api('/login', d); await start(); });
 }
 
@@ -185,12 +198,81 @@ $('#logout').addEventListener('click', async () => { await api('/logout', {}).ca
 
 async function start() {
   me = await api('/me');
+  // Пароль сброшен руководителем: пока не задан свой, программа не открывается
+  if (me.must_change_password) return showForcedPassword();
   dicts = await api('/dicts');
   $('#top').hidden = false;
   $('#burger').hidden = false;
-  $('#who').innerHTML = `${isOwner() ? 'Руководитель' : 'Менеджер'}:<br><strong>${esc(me.full_name)}</strong>${me.city ? ' · ' + esc(me.city) : ''}`;
+  renderWho();
   route();
   offerDraft();
+}
+const renderWho = () => {
+  $('#who').innerHTML = `<button type="button" class="who-btn" id="who-btn" title="Мой профиль: имя, телефон, пароль">
+    ${isOwner() ? 'Руководитель' : 'Менеджер'}:<br><strong>${esc(me.full_name)}</strong>${me.city ? ' · ' + esc(me.city) : ''}<span class="who-edit">⚙️ Профиль</span></button>`;
+  $('#who-btn').addEventListener('click', openProfile);
+};
+
+const passwordFields = (withOld = true) => `
+  ${withOld ? '<label class="field"><span>Текущий пароль *</span><input name="old_password" type="password" required autocomplete="current-password"></label>' : ''}
+  <label class="field"><span>Новый пароль * (от 8 символов)</span><input name="new_password" type="password" required minlength="8" autocomplete="new-password"></label>
+  <label class="field"><span>Новый пароль ещё раз *</span><input name="new_password2" type="password" required minlength="8" autocomplete="new-password"></label>`;
+const checkNewPassword = (d) => {
+  if (d.new_password.length < 8) throw new Error('Новый пароль должен быть не короче 8 символов');
+  if (d.new_password !== d.new_password2) throw new Error('Новые пароли не совпадают');
+};
+
+function showForcedPassword() {
+  $('#top').hidden = true;
+  $('#burger').hidden = true;
+  main.innerHTML = `<form class="login" id="f" autocomplete="off">
+    <h1>Задайте свой пароль</h1>
+    <p class="muted">${esc(me.full_name)}, руководитель выдал вам временный пароль. Придумайте свой — его будете знать только вы.</p>
+    <label class="field"><span>Временный пароль *</span><input name="old_password" type="password" required autocomplete="current-password"></label>
+    ${passwordFields(false)}
+    <p class="error"></p>
+    <button type="submit" class="btn btn-primary">Сохранить и войти</button>
+    <button type="button" class="btn" id="f-out">Выйти</button></form>`;
+  $('#f-out').addEventListener('click', async () => { await api('/logout', {}).catch(() => {}); showLogin(); });
+  onSubmit($('#f'), async (d) => {
+    checkNewPassword(d);
+    await api('/me/password', { old_password: d.old_password, new_password: d.new_password });
+    toast('Пароль сохранён', 'success');
+    await start();
+  });
+}
+
+function openProfile() {
+  const m = openModal(`${modalHead('⚙️ Мой профиль')}
+    <div class="modal-body">
+      <form id="pf-main" autocomplete="off">
+        <div class="form-grid">
+          <label class="field"><span>Имя *</span><input name="full_name" required value="${esc(me.full_name)}"></label>
+          <label class="field"><span>Телефон</span><input name="phone" value="${esc(me.phone ?? '')}"></label>
+        </div>
+        <p class="muted">Логин: <b>${esc(me.login ?? '—')}</b>${me.city ? ` · город: ${esc(me.city)}` : ''}. Логин, город и доступы меняет руководитель.</p>
+        <p class="error"></p><button type="submit" class="btn btn-primary btn-sm">💾 Сохранить</button>
+      </form>
+      <hr>
+      <form id="pf-pw" autocomplete="off"><h3>Сменить пароль</h3>
+        <div class="form-grid">${passwordFields()}</div>
+        <p class="muted">После смены пароля вход на других устройствах закроется.</p>
+        <p class="error"></p><button type="submit" class="btn btn-primary btn-sm">🔑 Сменить пароль</button>
+      </form>
+    </div>
+    <div class="modal-footer"><button type="button" class="btn" data-close>Закрыть</button></div>`, true);
+  onSubmit($('#pf-main', m), async (d) => {
+    await api('/me/profile', { full_name: d.full_name, phone: d.phone.trim() || null });
+    me = await api('/me');
+    renderWho();
+    toast('Профиль сохранён', 'success');
+  });
+  onSubmit($('#pf-pw', m), async (d) => {
+    checkNewPassword(d);
+    await api('/me/password', { old_password: d.old_password, new_password: d.new_password });
+    $('#pf-pw', m).reset();
+    toast('Пароль изменён', 'success');
+  });
 }
 
 // ---------- Страницы и боковое меню ----------
@@ -200,19 +282,22 @@ const PAGES = {
   clients: { group: 'Продажи', icon: '👤', title: 'Клиенты', render: pageClients },
   products: { group: 'Товары', icon: '🛋', title: 'Товары', render: pageProducts },
   stock: { group: 'Товары', icon: '📦', title: 'Склад', render: pageStock },
+  purchases: { group: 'Товары', icon: '🚚', title: 'Закупки', render: pagePurchases, perm: 'purchases' },
   reviews: { group: 'Товары', icon: '⭐', title: 'Отзывы', render: pageReviews },
   dashboard: { group: 'Отчёты', icon: '📈', title: 'Дашборд', render: pageDashboard },
   users: { group: 'Настройки', icon: '👥', title: 'Сотрудники', render: pageUsers, owner: true },
-  branches: { group: 'Настройки', icon: '🏢', title: 'Филиалы', render: pageBranches, owner: true },
-  refs: { group: 'Настройки', icon: '📚', title: 'Справочники', render: pageRefs, owner: true },
-  site: { group: 'Настройки', icon: '🌐', title: 'Сайт', render: pageSite, owner: true },
+  security: { group: 'Настройки', icon: '🛡', title: 'Безопасность', render: pageSecurity, owner: true },
+  branches: { group: 'Настройки', icon: '🏢', title: 'Филиалы', render: pageBranches, perm: 'branches' },
+  refs: { group: 'Настройки', icon: '📚', title: 'Справочники', render: pageRefs, perm: 'refs' },
+  site: { group: 'Настройки', icon: '🌐', title: 'Сайт', render: pageSite, perm: 'site' },
 };
 const newCount = { leads: 0, reviews: 0 }; // счётчики «новых» в меню
 let curPage = 'orders';
+const pageAllowed = (p) => (p.owner ? isOwner() : !p.perm || can(p.perm));
 
 function renderNav(key) {
   let group = '';
-  $('#nav').innerHTML = Object.entries(PAGES).filter(([, p]) => !p.owner || isOwner()).map(([k, p]) => {
+  $('#nav').innerHTML = Object.entries(PAGES).filter(([, p]) => pageAllowed(p)).map(([k, p]) => {
     const head = p.group !== group ? `<div class="side-group">${(group = p.group)}</div>` : '';
     const cnt = newCount[k] ? `<span class="cnt" title="Новые">${newCount[k]}</span>` : '';
     return `${head}<a href="#${k}" class="${k === key ? 'on' : ''}" title="${p.title}"><span class="ico">${p.icon}</span><span class="txt">${p.title}</span>${cnt}</a>`;
@@ -231,7 +316,7 @@ function route() {
   closeModal();
   $('#app').classList.remove('menu-open');
   let key = location.hash.slice(1);
-  if (!PAGES[key] || (PAGES[key].owner && !isOwner())) key = 'orders';
+  if (!PAGES[key] || !pageAllowed(PAGES[key])) key = 'orders';
   curPage = key;
   renderNav(key);
   refreshLeadCount();
@@ -322,7 +407,7 @@ async function loadOrders() {
     $('#f-manager').value = O.manager;
   }
   const pending = O.rows.filter((r) => r.status === 'pending_approval').length;
-  $('#banner').innerHTML = isOwner() && pending
+  $('#banner').innerHTML = can('discounts') && pending
     ? `<div class="banner">⏳ Ждут подтверждения скидки: ${pending}
         <button class="btn btn-sm" id="show-pending">Показать</button></div>` : '';
   $('#show-pending')?.addEventListener('click', () => { O.status = 'pending_approval'; $('#f-status').value = O.status; O.page = 1; renderOrders(); });
@@ -392,7 +477,7 @@ async function openOrder(o) {
         <p class="error"></p>
       </div>
       <div class="modal-footer">
-        ${o.status === 'pending_approval' && isOwner() ? '<button type="submit" value="approve" class="btn btn-success">✅ Подтвердить скидку</button>' : ''}
+        ${o.status === 'pending_approval' && can('discounts') ? '<button type="submit" value="approve" class="btn btn-success">✅ Подтвердить скидку</button>' : ''}
         ${o.status === 'cancelled' ? '' : '<button type="submit" value="cancel" class="btn btn-danger">Отменить заказ</button>'}
         <button type="button" class="btn" data-close>Закрыть</button>
       </div>
@@ -506,7 +591,7 @@ async function openCreate(client = null, draft = null, lead = null) {
   const err = $('.error', form);
   const syncRegion = bindRegion(m, 'w');
   const total = () => W.items.reduce((s, i) => s + i.qty * i.sale_price, 0);
-  const bigDiscount = () => !isOwner() && W.items.some((i) => i.sale_price < i.list_price * (1 - dicts.discount_pct / 100));
+  const bigDiscount = () => !can('discounts') && W.items.some((i) => i.sale_price < i.list_price * (1 - dicts.discount_pct / 100));
 
   // Черновик: сохраняем после каждого изменения; пустой мастер черновиком не считается
   const saveDraft = () => {
@@ -1064,8 +1149,8 @@ async function pageProducts() {
   const rows = await api('/products');
   main.innerHTML = `
     <div class="header">
-      <button class="btn btn-primary btn-sm" id="p-new">➕ Новый товар</button>
-      <button class="btn btn-sm" id="p-cat">📁 Новая категория</button>
+      ${can('products') ? `<button class="btn btn-primary btn-sm" id="p-new">➕ Новый товар</button>
+      <button class="btn btn-sm" id="p-cat">📁 Новая категория</button>` : '<h1>🛋 Товары</h1>'}
       <div class="header-right">Товаров: ${rows.length}. Поступление на склад — в разделе «📦 Склад»</div>
     </div>
     <div class="filters">
@@ -1094,7 +1179,7 @@ async function pageProducts() {
   $('#p-search').addEventListener('input', (e) => { P.search = e.target.value; render(); });
   $('#p-category').addEventListener('change', (e) => { P.category = e.target.value; render(); });
   $('#p-status').addEventListener('change', (e) => { P.status = e.target.value; render(); });
-  $('#p-new').addEventListener('click', () => openProduct(null));
+  $('#p-new')?.addEventListener('click', () => openProduct(null));
   $('#p-cat').addEventListener('click', openCategory);
   reloadProducts = () => { if (location.hash === '#products') route(); };
   render();
@@ -1120,7 +1205,7 @@ function openCategory() {
 
 // Поля карточки: «Характеристики» пишутся строками «Название: значение»
 function productForm(p, create) {
-  const priceLocked = !create && !isOwner();
+  const priceLocked = !create && !can('products');
   const attrs = Object.entries(p.attributes ?? {}).map(([k, v]) => `${k}: ${v}`).join('\n');
   return `
     <div class="form-grid">
@@ -1357,11 +1442,19 @@ const MOVES = {
 };
 
 async function pageStock() {
-  const rows = await api('/stock');
+  const [rows, transit] = await Promise.all([api('/stock'), api('/in-transit')]);
+  // Заказано у поставщиков и ещё не пришло: по товару — сколько и куда
+  const inTransit = new Map();
+  for (const t of transit) {
+    const x = inTransit.get(t.variant_id) ?? { qty: 0, where: [] };
+    x.qty += t.qty;
+    x.where.push(`${t.city}: ${t.qty}${t.expected_date ? ` (ждём ${dateRu(t.expected_date)})` : ''}`);
+    inTransit.set(t.variant_id, x);
+  }
   main.innerHTML = `
     <div class="header">
-      ${isOwner() ? `<button class="btn btn-primary btn-sm" data-op="receipt">📥 Поступление</button>
-        <button class="btn btn-sm" data-op="writeoff">📤 Списание</button>
+      ${can('purchases') ? '<a class="btn btn-primary btn-sm" href="#purchases" title="Приход товара оформляется в «Закупках»">📥 Приход</a>' : ''}
+      ${can('stock') ? `<button class="btn btn-sm" data-op="writeoff">📤 Списание</button>
         <button class="btn btn-sm" data-op="transfer">🔁 Перемещение</button>
         <button class="btn btn-sm" data-op="count">📋 Инвентаризация</button>` : '<h1>📦 Склад</h1>'}
       <div class="header-right"><div class="tabs">
@@ -1392,6 +1485,9 @@ async function pageStock() {
       { t: 'Категория', v: (r) => esc(r.category) },
       ...stockCities().map((c) => ({ t: esc(c.name), num: true, v: (r) => cell(r.by_city[c.name]), f: list.reduce((s, r) => s + (r.by_city[c.name] ?? 0), 0) })),
       { t: 'Всего', num: true, v: (r) => `<b>${r.total}</b>`, f: list.reduce((s, r) => s + r.total, 0) },
+      ...(inTransit.size ? [{ t: '🚚 В пути', num: true, v: (r) => (inTransit.has(r.variant_id)
+        ? `<span class="badge badge-yellow" title="${esc(inTransit.get(r.variant_id).where.join('; '))}">+${inTransit.get(r.variant_id).qty}</span>` : ''),
+      f: list.reduce((s, r) => s + (inTransit.get(r.variant_id)?.qty ?? 0), 0) }] : []),
     ], list);
   };
   $('#s-search').addEventListener('input', (e) => { S.search = e.target.value; render(); });
@@ -1417,7 +1513,7 @@ async function renderMoves() {
   if (!$('#m-table')) return;
   $('#m-table').innerHTML = table([
     { t: 'Когда', v: (r) => new Date(r.moved_at).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' }) },
-    { t: 'Город', v: (r) => esc(r.city) }, { t: 'Операция', v: (r) => badgeOf(...MOVES[r.type]) },
+    { t: 'Город', v: (r) => esc(r.city) }, { t: 'Операция', v: (r) => (r.purchase_id && r.type === 'adjustment' ? badgeOf('Отмена прихода', 'red') : badgeOf(...MOVES[r.type])) },
     { t: 'Товар', v: (r) => `${esc(r.product)} — ${esc(r.variant)}` }, { t: 'Артикул', v: (r) => esc(r.sku) },
     { t: 'Кол-во', num: true, v: (r) => `<b style="color:${r.qty > 0 ? 'var(--green)' : 'var(--red)'}">${r.qty > 0 ? '+' : ''}${r.qty}</b>` },
     { t: 'Комментарий', v: (r) => esc(r.comment) }, { t: 'Кто', v: (r) => esc(r.user_name ?? 'система') },
@@ -1433,9 +1529,6 @@ function openStockOp(op, rows) {
   const field = (label, html) => `<label class="field"><span>${label}</span>${html}</label>`;
   const qtyTitle = op === 'count' ? 'По факту, шт.' : 'Кол-во';
   const T = {
-    receipt: ['📥 Поступление товара на склад', `<div class="form-grid">${field('Город (склад) *', `<select name="city_id">${cityOpts}</select>`)}
-      ${field('Комментарий (поставщик, накладная)', '<input name="comment">')}</div>`,
-      '<p class="muted">Нет нужного товара? Сначала заведите его в разделе «🛋 Товары».</p>'],
     writeoff: ['📤 Списание (брак, повреждение)', `<div class="form-grid">${field('Город (склад) *', `<select name="city_id">${cityOpts}</select>`)}
       ${field('Причина *', '<input name="reason" placeholder="Брак: скол на столешнице">')}</div>`, ''],
     transfer: ['🔁 Перемещение между городами', `<div class="form-grid">${field('Откуда *', `<select name="city_id">${cityOpts}</select>`)}
@@ -1454,7 +1547,7 @@ function openStockOp(op, rows) {
         ${fill ? `<button type="button" class="btn btn-sm" id="r-fill">${fill}</button>` : ''}</p>
       ${T[2]}<p class="error"></p></div>
     <div class="modal-footer"><span class="muted" id="r-sum"></span><button type="button" class="btn" data-close>Отмена</button><button type="submit" class="btn btn-primary">Провести</button></div></form>`,
-  op !== 'receipt');
+  true);
   const form = $('#f', m);
   const cityName = () => dicts.cities.find((c) => String(c.id) === form.city_id.value)?.name;
   const have = (variantId) => rows.find((r) => String(r.variant_id) === String(variantId))?.by_city[cityName()] ?? 0;
@@ -1500,10 +1593,7 @@ function openStockOp(op, rows) {
       if (items.some((i) => !(Number(i.q) >= 1))) throw new Error('Количество должно быть больше нуля');
       const list = items.map((i) => ({ variant_id: i.variant_id, qty: Number(i.q) }));
       const total = list.reduce((s, i) => s + i.qty, 0);
-      if (op === 'receipt') {
-        await api('/stock/receipt', { city_id, items: list, comment: d.comment });
-        toast(`Поступление проведено: ${total} шт. в ${cityName()}`, 'success');
-      } else if (op === 'writeoff') {
+      if (op === 'writeoff') {
         await api('/stock/writeoff', { city_id, items: list, reason: d.reason });
         toast(`Списано ${total} шт.`, 'success');
       } else {
@@ -1517,7 +1607,509 @@ function openStockOp(op, rows) {
   });
 }
 
+// ================= Закупки: приходы, поставщики, оплаты (право «Закупки») =================
+// Приход — накладная поставщика: товар, цена закупа, количество по городам. Проведение кладёт товар на склады
+// и обновляет цену закупа с даты накладной. Отмена проведённого — обратными движениями, если товар ещё на складе.
+const PURCHASE_STATUS = {
+  draft: ['Черновик', 'gray'], ordered: ['В пути', 'yellow'], received: ['Проведён', 'green'], cancelled: ['Отменён', 'red'],
+};
+const PU = { tab: 'purchases', status: '', supplier: '', from: shiftDays(90), to: today() };
+const dateRu = (d) => (d ? new Date(d + 'T00:00').toLocaleDateString('ru-RU') : '—');
+
+async function pagePurchases() {
+  const suppliers = await api('/suppliers');
+  const supOpts = (empty) => opts(suppliers.filter((s) => s.active).map((s) => ({ id: s.id, name: s.name })), empty);
+  const tabs = [['purchases', '📄 Приходы'], ['suppliers', '🏭 Поставщики'], ['payments', '💳 Оплаты']];
+  main.innerHTML = `
+    <div class="header"><h1>🚚 Закупки</h1>
+      <div class="header-right">
+        ${PU.tab === 'purchases' ? '<button class="btn btn-primary btn-sm" id="pu-new">➕ Новый приход</button>' : ''}
+        ${PU.tab === 'suppliers' ? '<button class="btn btn-primary btn-sm" id="su-new">➕ Поставщик</button>' : ''}
+        ${PU.tab === 'payments' ? '<button class="btn btn-primary btn-sm" id="pay-new">➕ Оплата</button>' : ''}
+        <div class="tabs">${tabs.map(([k, t]) => `<button class="tab ${k === PU.tab ? 'active' : ''}" data-putab="${k}">${t}</button>`).join('')}</div></div></div>
+    <div id="pu-body"><p class="empty">Загрузка…</p></div>`;
+  $$('[data-putab]').forEach((b) => b.addEventListener('click', () => { PU.tab = b.dataset.putab; pagePurchases().catch((x) => showError(x)); }));
+  $('#pu-new')?.addEventListener('click', () => {
+    if (!suppliers.some((s) => s.active)) return toast('Сначала добавьте поставщика на вкладке «Поставщики»', 'error');
+    openPurchase(null).catch((x) => showError(x));
+  });
+  $('#su-new')?.addEventListener('click', () => openSupplier(null));
+  $('#pay-new')?.addEventListener('click', () => openPayment({ suppliers }));
+
+  if (PU.tab === 'suppliers') {
+    $('#pu-body').innerHTML = `<div class="table-wrap">${table([
+      { t: 'Поставщик', v: (s) => `<b>${esc(s.name)}</b>${s.comment ? `<div class="muted">${esc(s.comment)}</div>` : ''}` },
+      { t: 'Контакт', v: (s) => [esc(s.contact ?? ''), esc(s.phone ?? '')].filter(Boolean).join('<br>') || '—' },
+      { t: 'Закуплено', num: true, v: (s) => money(s.bought), f: money(suppliers.reduce((a, s) => a + Number(s.bought), 0)) },
+      { t: 'Оплачено', num: true, v: (s) => money(s.paid), f: money(suppliers.reduce((a, s) => a + Number(s.paid), 0)) },
+      { t: 'Долг', num: true, v: (s) => (Number(s.debt) > 0 ? `<b style="color:var(--red)">${money(s.debt)}</b>` : Number(s.debt) < 0 ? `<span title="Переплата">${money(s.debt)}</span>` : '0 ₸'),
+        f: money(suppliers.reduce((a, s) => a + Number(s.debt), 0)) },
+      { t: 'Последний приход', v: (s) => dateRu(s.last_date) },
+      { t: '', v: (s) => `${s.active ? '' : badgeOf('Не работаем', 'gray')}
+          <button class="btn btn-sm" data-su="${s.id}">✏️</button>
+          <button class="btn btn-sm" data-supay="${s.id}">💳 Оплата</button>
+          <button class="btn btn-sm" data-sulist="${s.id}">📄 Приходы</button>` },
+    ], suppliers)}</div>
+    <p class="muted">Закуплено — сумма проведённых приходов. Долг = закуплено − оплачено; минус — переплата (аванс).</p>`;
+    $$('[data-su]').forEach((b) => b.addEventListener('click', () => openSupplier(suppliers.find((s) => s.id === Number(b.dataset.su)))));
+    $$('[data-supay]').forEach((b) => b.addEventListener('click', () => openPayment({ suppliers, supplierId: Number(b.dataset.supay) })));
+    $$('[data-sulist]').forEach((b) => b.addEventListener('click', () => {
+      Object.assign(PU, { tab: 'purchases', supplier: b.dataset.sulist, status: '', from: '' });
+      pagePurchases().catch((x) => showError(x));
+    }));
+    return;
+  }
+
+  if (PU.tab === 'payments') {
+    const pays = await api('/supplier-payments');
+    $('#pu-body').innerHTML = `<div class="table-wrap">${table([
+      { t: 'Дата', v: (p) => dateRu(p.paid_on) }, { t: 'Поставщик', v: (p) => esc(p.supplier) },
+      { t: 'Сумма', num: true, v: (p) => `<b>${money(p.amount)}</b>`, f: money(pays.reduce((a, p) => a + Number(p.amount), 0)) },
+      { t: 'За приход', v: (p) => (p.purchase_id ? `<a href="#" data-open-pu="${p.purchase_id}">№${p.purchase_id}${p.doc_number ? ` (накл. ${esc(p.doc_number)})` : ''}</a>` : '—') },
+      { t: 'Комментарий', v: (p) => esc(p.comment ?? '') }, { t: 'Внёс', v: (p) => esc(p.created_by_name ?? '') },
+      { t: '', v: (p) => `<button class="btn btn-sm" data-paydel="${p.id}" title="Удалить ошибочную оплату">🗑</button>` },
+    ], pays)}</div>
+    <p class="muted">Ошибочную оплату можно удалить — это останется в журнале действий.</p>`;
+    $$('[data-open-pu]').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); openPurchase(Number(a.dataset.openPu)).catch((x) => showError(x)); }));
+    $$('[data-paydel]').forEach((b) => b.addEventListener('click', async () => {
+      if (!b.dataset.sure) { b.dataset.sure = '1'; b.textContent = 'Удалить?'; return; }
+      try { await api(`/supplier-payments/${b.dataset.paydel}/delete`, {}); toast('Оплата удалена', 'success'); await pagePurchases(); } catch (x) { showError(x); }
+    }));
+    return;
+  }
+
+  // Приходы
+  const qs = new URLSearchParams(Object.entries({ status: PU.status, supplier_id: PU.supplier, from: PU.from, to: PU.to }).filter(([, v]) => v));
+  const rows = await api('/purchases?' + qs);
+  $('#pu-body').innerHTML = `
+    <div class="filters">
+      <select id="pu-status"><option value="">Статус: все</option>${Object.entries(PURCHASE_STATUS).map(([k, [t]]) => `<option value="${k}">${t}</option>`).join('')}</select>
+      <select id="pu-sup">${opts(suppliers.map((s) => ({ id: s.id, name: s.name })), 'Поставщик: все')}</select>
+      <div class="period-picker"><span>Дата накладной:</span><input type="date" id="pu-from" value="${PU.from}"><span>|</span><input type="date" id="pu-to" value="${PU.to}"></div>
+      <span class="muted">Черновики и «в пути» — всегда сверху</span>
+    </div>
+    <div class="table-wrap">${table([
+      { t: '№', v: (r) => `<b>${r.id}</b>` }, { t: 'Накладная', v: (r) => `${dateRu(r.doc_date)}${r.doc_number ? `<div class="muted">№ ${esc(r.doc_number)}</div>` : ''}` },
+      { t: 'Поставщик', v: (r) => esc(r.supplier) },
+      { t: 'Статус', v: (r) => badgeOf(...PURCHASE_STATUS[r.status]) + (r.status === 'ordered' && r.expected_date ? `<div class="muted">ждём ${dateRu(r.expected_date)}</div>` : '') },
+      { t: 'Города', v: (r) => esc(r.cities ?? '—') },
+      { t: 'Товаров', num: true, v: (r) => `${r.lines} · ${r.qty} шт` },
+      { t: 'Сумма', num: true, v: (r) => `<b>${money(r.total)}</b>${Number(r.paid) ? `<div class="muted">оплачено ${money(r.paid)}</div>` : ''}`,
+        f: money(rows.filter((r) => r.status === 'received').reduce((a, r) => a + Number(r.total), 0)) },
+      { t: 'Оформил', v: (r) => esc(r.created_by_name ?? '') },
+    ], rows, (r) => `data-pu="${r.id}" style="cursor:pointer" ${r.status === 'ordered' ? 'class="row-new"' : ''}`)}</div>
+    <p class="muted">Итог внизу — сумма проведённых приходов в списке. Нажмите на приход, чтобы открыть.</p>`;
+  $('#pu-status').value = PU.status;
+  $('#pu-sup').value = PU.supplier;
+  for (const [sel, k] of [['#pu-status', 'status'], ['#pu-sup', 'supplier'], ['#pu-from', 'from'], ['#pu-to', 'to']]) {
+    $(sel).addEventListener('change', (e) => { PU[k] = e.target.value; pagePurchases().catch((x) => showError(x)); });
+  }
+  $$('[data-pu]').forEach((tr) => tr.addEventListener('click', () => openPurchase(Number(tr.dataset.pu)).catch((x) => showError(x))));
+}
+
+// Окно прихода: черновик и «в пути» редактируются; проведённый и отменённый — только просмотр
+async function openPurchase(id) {
+  const [stock, suppliers, lastCosts, pu] = await Promise.all([
+    api('/stock'), api('/suppliers'), api('/purchases/last-costs'), id ? api('/purchases/' + id) : null]);
+  const editable = !pu || ['draft', 'ordered'].includes(pu.status);
+  const cities = dicts.cities;
+  const variants = stock.filter((r) => r.product_active !== false);
+  const vName = (r) => `${r.product} — ${r.variant} (${r.sku})`;
+  const costOf = Object.fromEntries(lastCosts.map((c) => [c.variant_id, c.cost]));
+  const title = pu ? `Приход №${pu.id} ${badgeOf(...PURCHASE_STATUS[pu.status])}` : 'Новый приход';
+  const reload = async () => { closeModal(); await pagePurchases(); };
+
+  if (!editable) {
+    // Просмотр: строки по товарам, количества по городам
+    const byVar = new Map();
+    for (const it of pu.items) {
+      const row = byVar.get(it.variant_id) ?? { ...it, cities: {} };
+      row.cities[it.city] = it.qty;
+      byVar.set(it.variant_id, row);
+    }
+    const cityNames = [...new Set(pu.items.map((i) => i.city))];
+    const lines = [...byVar.values()];
+    const m = openModal(`${modalHead(title)}
+      <div class="modal-body">
+        <div class="pu-info">
+          <div><span class="muted">Поставщик</span><b>${esc(pu.supplier)}</b></div>
+          <div><span class="muted">Накладная</span><b>${pu.doc_number ? '№ ' + esc(pu.doc_number) + ' от ' : ''}${dateRu(pu.doc_date)}</b></div>
+          <div><span class="muted">Оформил</span><b>${esc(pu.created_by_name ?? '—')}</b></div>
+          ${pu.received_at ? `<div><span class="muted">Провёл</span><b>${esc(pu.received_by_name ?? '')}, ${new Date(pu.received_at).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' })}</b></div>` : ''}
+          ${pu.status === 'cancelled' ? `<div><span class="muted">Отменён</span><b>${new Date(pu.cancelled_at).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' })}: ${esc(pu.cancel_reason)}</b></div>` : ''}
+          ${pu.comment ? `<div style="grid-column:1/-1"><span class="muted">Комментарий</span>${esc(pu.comment)}</div>` : ''}
+        </div>
+        <div class="table-wrap">${table([
+          { t: 'Товар', v: (r) => `${esc(r.product)} — ${esc(r.variant)}<div class="muted">${esc(r.sku)}</div>` },
+          { t: 'Закуп', num: true, v: (r) => money(r.cost) + (r.prev_cost != null && Number(r.prev_cost) !== Number(r.cost) ? `<div class="muted">было ${money(r.prev_cost)}</div>` : '') },
+          ...cityNames.map((c) => ({ t: esc(c), num: true, v: (r) => r.cities[c] ?? '—' })),
+          { t: 'Всего', num: true, v: (r) => Object.values(r.cities).reduce((a, q) => a + q, 0), f: pu.qty },
+          { t: 'Сумма', num: true, v: (r) => money(Object.values(r.cities).reduce((a, q) => a + q, 0) * r.cost), f: `<b>${money(pu.total)}</b>` },
+        ], lines)}</div>
+        <p><b>Оплачено:</b> ${money(pu.paid)}${pu.payments.length ? ` (${pu.payments.map((p) => `${dateRu(p.paid_on)} — ${money(p.amount)}`).join('; ')})` : ''}</p>
+        ${pu.status === 'received' ? `<form id="pu-cancel" class="pu-cancel" autocomplete="off">
+          <label class="field" style="flex:1"><span>Отменить приход — причина *</span><input name="reason" required placeholder="Ошибка в накладной, возврат поставщику…"></label>
+          <button type="submit" class="btn">↩ Отменить приход</button>
+          <p class="muted" style="flex-basis:100%">Товар уйдёт со складов обратными движениями (если его ещё не продали), цена закупа вернётся к прежней.</p>
+          <p class="error"></p></form>` : ''}
+      </div>
+      <div class="modal-footer">
+        ${pu.status === 'received' ? `<button type="button" class="btn" id="pu-pay">💳 Оплата по приходу</button>` : ''}
+        <button type="button" class="btn btn-primary" data-close>Закрыть</button></div>`);
+    if ($('#pu-cancel', m)) {
+      onSubmit($('#pu-cancel', m), async (d) => {
+        await api(`/purchases/${pu.id}/cancel`, { reason: d.reason });
+        toast(`Приход №${pu.id} отменён`, 'success');
+        await reload();
+      });
+    }
+    $('#pu-pay', m)?.addEventListener('click', () => openPayment({ suppliers, supplierId: pu.supplier_id, purchaseId: pu.id, amount: Math.max(0, pu.total - pu.paid) }));
+    return;
+  }
+
+  // Редактор: строка = товар + цена закупа + количество по каждому городу
+  const m = openModal(`${modalHead(title)}
+    <form id="f" style="display:contents" autocomplete="off"><div class="modal-body">
+      <div class="form-grid">
+        <label class="field"><span>Поставщик *</span><select name="supplier_id">${opts(suppliers.filter((s) => s.active || s.id === pu?.supplier_id), '— выберите —')}</select></label>
+        <label class="field"><span>№ накладной</span><input name="doc_number" value="${esc(pu?.doc_number ?? '')}" placeholder="как у поставщика"></label>
+        <label class="field"><span>Дата накладной *</span><input name="doc_date" type="date" value="${pu?.doc_date ?? today()}" required></label>
+        <label class="field"><span>Ждём (если в пути)</span><input name="expected_date" type="date" value="${pu?.expected_date ?? ''}"></label>
+        <label class="field" style="grid-column:1/-1"><span>Комментарий</span><input name="comment" value="${esc(pu?.comment ?? '')}" placeholder="Условия, доставка, кто принимал…"></label>
+      </div>
+      <div class="table-wrap"><table class="pu-lines"><thead><tr><th>Товар</th><th class="num">Закуп, ₸</th>
+        ${cities.map((c) => `<th class="num">${esc(c.name)}, шт</th>`).join('')}<th class="num">Всего</th><th class="num">Сумма</th><th></th></tr></thead>
+        <tbody id="pu-items"></tbody>
+        <tfoot><tr><td colspan="${cities.length + 2}"><button type="button" class="btn btn-sm" id="pu-add">➕ Товар</button></td>
+          <td class="num"><b id="pu-qty">0</b></td><td class="num"><b id="pu-sum">0 ₸</b></td><td></td></tr></tfoot></table></div>
+      <p class="muted">Количество пишите в колонку того города, куда товар поедет — отдельное перемещение не нужно. Цена закупа подставляется последняя известная;
+        при проведении она станет ценой закупа товара с даты накладной. Нет товара в списке? Заведите его в «🛋 Товары».</p>
+      <p class="error"></p></div>
+    <div class="modal-footer">
+      <button type="button" class="btn" data-close>Закрыть</button>
+      ${pu ? '<button type="button" class="btn" id="pu-drop">✕ Отменить приход</button>' : ''}
+      <button type="submit" class="btn" value="draft">💾 Черновик</button>
+      <button type="submit" class="btn" value="ordered">🚚 Заказан, в пути</button>
+      <button type="submit" class="btn btn-primary" value="receive">✅ Провести — товар пришёл</button>
+    </div></form>`, false, true);
+  const form = $('#f', m);
+  if (pu) form.supplier_id.value = pu.supplier_id;
+  const body = $('#pu-items', m);
+  const recalc = () => {
+    let qty = 0; let sum = 0;
+    $$('tr', body).forEach((tr) => {
+      const n = $$('.pu-q', tr).reduce((a, i) => a + (Number(i.value) || 0), 0);
+      const s = n * (Number($('.pu-c', tr).value) || 0);
+      $('.pu-n', tr).textContent = n;
+      $('.pu-s', tr).textContent = money(s);
+      qty += n; sum += s;
+    });
+    $('#pu-qty', m).textContent = qty;
+    $('#pu-sum', m).textContent = money(sum);
+  };
+  const addLine = (variantId = '', cost = '', qtys = {}) => {
+    const tr = body.insertRow();
+    tr.innerHTML = `<td><select class="pu-v" style="min-width:260px">${opts(variants.map((r) => ({ id: r.variant_id, name: vName(r) })), '— выберите товар —')}</select></td>
+      <td class="num"><input class="pu-c" type="number" min="0" step="1" value="${esc(cost)}" style="width:110px"></td>
+      ${cities.map((c) => `<td class="num"><input class="pu-q" data-city="${c.id}" type="number" min="0" step="1" value="${qtys[c.id] ?? ''}" style="width:80px"></td>`).join('')}
+      <td class="num pu-n">0</td><td class="num pu-s">0 ₸</td><td><button type="button" class="link r-rm" title="Убрать строку">✕</button></td>`;
+    $('.pu-v', tr).value = variantId;
+    $('.pu-v', tr).addEventListener('change', (e) => { if (!$('.pu-c', tr).value && costOf[e.target.value] != null) $('.pu-c', tr).value = costOf[e.target.value]; recalc(); });
+    $('.r-rm', tr).addEventListener('click', () => { tr.remove(); recalc(); });
+  };
+  if (pu) {
+    const byVar = new Map();
+    for (const it of pu.items) {
+      const row = byVar.get(it.variant_id) ?? { cost: it.cost, q: {} };
+      row.q[it.city_id] = it.qty;
+      byVar.set(it.variant_id, row);
+    }
+    byVar.forEach((r, v) => addLine(v, r.cost, r.q));
+  }
+  if (!body.rows.length) addLine();
+  recalc();
+  body.addEventListener('input', recalc);
+  $('#pu-add', m).addEventListener('click', () => addLine());
+  $('#pu-drop', m)?.addEventListener('click', async () => {
+    const reason = prompt('Причина отмены прихода:');
+    if (!reason?.trim()) return;
+    try { await api(`/purchases/${pu.id}/cancel`, { reason }); toast(`Приход №${pu.id} отменён`, 'success'); await reload(); } catch (x) { showError(x); }
+  });
+  onSubmit(form, async (d, btn) => {
+    const action = btn?.value ?? 'draft';
+    const items = [];
+    for (const tr of $$('tr', body)) {
+      const variant_id = Number($('.pu-v', tr).value);
+      const qs = $$('.pu-q', tr).filter((i) => Number(i.value) > 0);
+      if (!variant_id && !qs.length) continue;
+      if (!variant_id) throw new Error('В строке не выбран товар');
+      if (!qs.length) throw new Error('Укажите количество хотя бы в одном городе');
+      if ($('.pu-c', tr).value === '') throw new Error('Укажите цену закупа в каждой строке (0 — если бесплатно)');
+      for (const i of qs) items.push({ variant_id, city_id: Number(i.dataset.city), qty: Number(i.value), cost: Number($('.pu-c', tr).value) });
+    }
+    const vs = items.map((i) => i.variant_id);
+    if ($$('tr', body).filter((tr) => $('.pu-v', tr).value).length !== new Set(vs).size) throw new Error('Один товар в двух строках — объедините их');
+    const payload = { supplier_id: Number(d.supplier_id) || 0, doc_number: d.doc_number || null, doc_date: d.doc_date || null,
+      expected_date: d.expected_date || null, comment: d.comment || null, status: action === 'ordered' ? 'ordered' : (pu?.status === 'ordered' && action === 'receive' ? 'ordered' : 'draft'), items };
+    let pid = pu?.id;
+    if (pid) await api(`/purchases/${pid}`, payload);
+    else pid = (await api('/purchases', payload)).id;
+    if (action === 'receive') {
+      try {
+        await api(`/purchases/${pid}/receive`, {});
+      } catch (x) { x.message = `Приход №${pid} сохранён, но не проведён: ${x.message}`; throw x; }
+      toast(`Приход №${pid} проведён: товар на складах, цены закупа обновлены`, 'success');
+    } else toast(action === 'ordered' ? `Приход №${pid}: заказан, в пути` : `Приход №${pid} сохранён как черновик`, 'success');
+    await reload();
+  });
+}
+
+function openSupplier(s) {
+  const m = openModal(`${modalHead(s ? `Поставщик: ${esc(s.name)}` : 'Новый поставщик')}
+    <form id="f" style="display:contents" autocomplete="off"><div class="modal-body"><div class="form-grid">
+      <label class="field"><span>Название *</span><input name="name" required value="${esc(s?.name ?? '')}"></label>
+      <label class="field"><span>Телефон</span><input name="phone" value="${esc(s?.phone ?? '')}"></label>
+      <label class="field"><span>Контактное лицо</span><input name="contact" value="${esc(s?.contact ?? '')}"></label>
+      ${s ? `<label class="field-check"><input type="checkbox" name="active" ${s.active ? 'checked' : ''}> Работаем (снимите, чтобы не предлагать в новых приходах)</label>` : ''}
+      <label class="field" style="grid-column:1/-1"><span>Комментарий</span><textarea name="comment" rows="2" placeholder="Реквизиты, условия оплаты, сроки поставки">${esc(s?.comment ?? '')}</textarea></label>
+    </div><p class="error"></p></div>
+    <div class="modal-footer"><button type="button" class="btn" data-close>Отмена</button><button type="submit" class="btn btn-primary">Сохранить</button></div></form>`, true);
+  onSubmit($('#f', m), async (d) => {
+    const body = { name: d.name, phone: d.phone || null, contact: d.contact || null, comment: d.comment || null };
+    if (s) await api(`/suppliers/${s.id}`, { ...body, active: !!d.active });
+    else await api('/suppliers', body);
+    closeModal();
+    toast('Поставщик сохранён', 'success');
+    await pagePurchases();
+  });
+}
+
+async function openPayment({ suppliers, supplierId = '', purchaseId = '', amount = '' }) {
+  const m = openModal(`${modalHead('💳 Оплата поставщику')}
+    <form id="pay" style="display:contents" autocomplete="off"><div class="modal-body"><div class="form-grid">
+      <label class="field"><span>Поставщик *</span><select name="supplier_id">${opts(suppliers.map((s) => ({ id: s.id, name: `${s.name}${Number(s.debt) ? ` — долг ${money(s.debt)}` : ''}` })), '— выберите —')}</select></label>
+      <label class="field"><span>Сумма, ₸ *</span><input name="amount" type="number" min="1" step="1" required value="${amount || ''}"></label>
+      <label class="field"><span>Дата оплаты</span><input name="paid_on" type="date" value="${today()}"></label>
+      <label class="field"><span>За приход (необязательно)</span><select name="purchase_id"></select></label>
+      <label class="field" style="grid-column:1/-1"><span>Комментарий</span><input name="comment" placeholder="Наличные, Kaspi, перевод…"></label>
+    </div><p class="error"></p></div>
+    <div class="modal-footer"><button type="button" class="btn" data-close>Отмена</button><button type="submit" class="btn btn-primary">Записать оплату</button></div></form>`, true);
+  const f = $('#pay', m);
+  const loadPurchases = async () => {
+    const sid = f.supplier_id.value;
+    const list = sid ? await api(`/purchases?status=received&supplier_id=${sid}`) : [];
+    f.purchase_id.innerHTML = opts(list.map((p) => ({ id: p.id, name: `№${p.id} от ${dateRu(p.doc_date)} — ${money(p.total)}${Number(p.paid) ? `, оплачено ${money(p.paid)}` : ''}` })), '— без привязки —');
+    f.purchase_id.value = String(purchaseId || '');
+  };
+  f.supplier_id.value = String(supplierId || '');
+  f.supplier_id.addEventListener('change', () => { purchaseId = ''; loadPurchases().catch((x) => showError(x)); });
+  await loadPurchases();
+  onSubmit(f, async (d) => {
+    await api('/supplier-payments', { supplier_id: Number(d.supplier_id) || 0, amount: Number(d.amount), paid_on: d.paid_on || null,
+      purchase_id: d.purchase_id ? Number(d.purchase_id) : null, comment: d.comment || null });
+    closeModal();
+    toast(`Оплата ${money(d.amount)} записана`, 'success');
+    await pagePurchases();
+  });
+}
+
+// ================= Журнал действий (только руководитель) =================
+const AUDIT_TABLES = {
+  session: 'Вход в систему', user_logins: 'Логины и пароли', users: 'Сотрудники', orders: 'Заказы', order_items: 'Позиции заказов',
+  clients: 'Клиенты', leads: 'Заявки', products: 'Товары', product_variants: 'Цвета товаров', product_images: 'Фото товаров',
+  product_costs: 'Цены закупа', categories: 'Категории', stock_movements: 'Склад', purchases: 'Приходы', suppliers: 'Поставщики',
+  supplier_payments: 'Оплаты поставщикам', security_settings: 'Безопасность', cities: 'Филиалы', pages: 'Страницы сайта', faq: 'Вопросы и ответы', slides: 'Слайдер',
+  reviews: 'Отзывы', sources: 'Источники', payment_methods: 'Способы оплаты', delivery_methods: 'Способы доставки', settings: 'Настройки',
+};
+const AUDIT_ACTIONS = {
+  INSERT: ['Добавил', 'green'], UPDATE: ['Изменил', 'blue'], DELETE: ['Удалил', 'red'], LOGIN: ['Вошёл', 'gray'], LOGOUT: ['Вышел', 'gray'],
+  LOGIN_FAILED: ['Неудачный вход', 'red'], PASSWORD_CHANGED: ['Сменил свой пароль', 'yellow'], PASSWORD_RESET: ['Сбросил пароль', 'yellow'],
+  LOGIN_CREATED: ['Выдал вход', 'yellow'], LOGIN_CHANGED: ['Сменил логин', 'yellow'],
+};
+const AUDIT_FIELDS = {
+  name: 'название', title: 'заголовок', full_name: 'имя', status: 'статус', active: 'активен', published: 'на сайте', retail_price: 'цена',
+  perms: 'права', orders_scope: 'видит заказы', stock_cities: 'видит склады', phone: 'телефон', address: 'адрес', cost: 'закуп',
+  comment: 'комментарий', sale_price: 'цена продажи', qty: 'кол-во', role: 'роль', city_id: 'город', manager_id: 'менеджер',
+  cancel_reason: 'причина отмены', body: 'текст', question: 'вопрос', answer: 'ответ', amount: 'сумма', doc_number: '№ накладной',
+  doc_date: 'дата накладной', expected_date: 'ждём', must_change_password: 'сменить пароль', slug: 'адрес', on_site: 'на сайте', value: 'значение',
+};
+const AUDIT_SKIP = new Set(['updated_at', 'created_at', 'moderated_at', 'received_at', 'cancelled_at', 'approved_at']);
+const A = { from: shiftDays(7), to: today(), user: '', table: '' };
+const short = (v) => { const s = typeof v === 'string' ? v : JSON.stringify(v); return s == null ? '—' : s.length > 60 ? s.slice(0, 57) + '…' : s; };
+
+function auditObject(r) {
+  const d = r.new_data ?? r.old_data ?? {};
+  if (r.table_name === 'session') return d.login ? `логин «${esc(d.login)}»` : '';
+  if (r.table_name === 'orders' || r.table_name === 'order_items') return `Заказ №${esc(d.order_id ?? d.id ?? r.row_id)}`;
+  if (r.table_name === 'purchases') return `Приход №${esc(r.row_id)}`;
+  if (r.table_name === 'stock_movements') return `${MOVES[d.type]?.[0] ?? esc(d.type)} ${d.qty > 0 ? '+' : ''}${d.qty} шт · ${esc(dicts.cities.find((c) => c.id === d.city_id)?.name ?? '')}`;
+  if (r.table_name === 'product_costs') return `вариант #${esc(d.variant_id)}: ${money(d.cost)} с ${dateRu(d.valid_from)}`;
+  if (r.table_name === 'supplier_payments') return `${money(d.amount)} от ${dateRu(d.paid_on)}`;
+  if (r.table_name === 'user_logins') return `сотрудник #${esc(r.row_id)}${d.login ? ` · ${esc(d.login)}` : ''}`;
+  const name = d.name ?? d.title ?? d.full_name ?? d.question ?? d.first_name ?? d.key;
+  return name ? esc(short(name)) : `#${esc(r.row_id ?? '')}`;
+}
+function auditChanges(r) {
+  if (r.table_name === 'session') return r.new_data?.ip ? `<span class="muted">${esc(r.new_data.ip)} · ${esc(short(r.new_data.ua ?? ''))}</span>` : '';
+  if (r.action === 'LOGIN_CHANGED') return `${esc(r.old_data.login)} → ${esc(r.new_data.login)}`;
+  if (r.action !== 'UPDATE' || !r.old_data || !r.new_data) return r.table_name === 'stock_movements' && r.new_data?.comment ? esc(r.new_data.comment) : '';
+  return Object.keys(r.new_data).filter((k) => !AUDIT_SKIP.has(k) && JSON.stringify(r.old_data[k]) !== JSON.stringify(r.new_data[k]))
+    .map((k) => `<div><span class="muted">${esc(AUDIT_FIELDS[k] ?? k)}:</span> ${esc(short(r.old_data[k]))} → <b>${esc(short(r.new_data[k]))}</b></div>`).join('');
+}
+
+async function renderAudit(el) {
+  const users = await api('/users');
+  const qs = new URLSearchParams(Object.entries({ from: A.from, to: A.to, user_id: A.user, table: A.table }).filter(([, v]) => v));
+  const rows = await api('/audit?' + qs);
+  el.innerHTML = `
+    <p class="muted">Кто, когда и что сделал. Записи нельзя изменить или удалить. Видит только руководитель.</p>
+    <div class="filters">
+      <div class="period-picker"><span>Период:</span><input type="date" id="a-from" value="${A.from}"><span>|</span><input type="date" id="a-to" value="${A.to}"></div>
+      <select id="a-user">${opts(users.map((u) => ({ id: u.id, name: u.full_name })), 'Сотрудник: все')}</select>
+      <select id="a-table"><option value="">Раздел: все</option>${Object.entries(AUDIT_TABLES).map(([k, t]) => `<option value="${k}">${t}</option>`).join('')}</select>
+      <span class="muted">${rows.length === 1000 ? 'Показаны последние 1000 записей — сузьте период' : `Записей: ${rows.length}`}</span>
+    </div>
+    <div class="table-wrap">${table([
+      { t: 'Когда', v: (r) => new Date(r.at).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'medium' }) },
+      { t: 'Кто', v: (r) => esc(r.user_name ?? (r.table_name === 'reviews' || r.table_name === 'leads' ? 'покупатель' : r.app_user_id ? '#' + r.app_user_id : 'система')) },
+      { t: 'Раздел', v: (r) => esc(AUDIT_TABLES[r.table_name] ?? r.table_name) },
+      { t: 'Действие', v: (r) => badgeOf(...(AUDIT_ACTIONS[r.action] ?? [esc(r.action), 'gray'])) },
+      { t: 'Что', v: (r) => auditObject(r) },
+      { t: 'Изменения', v: (r) => `${auditChanges(r)}${r.old_data || r.new_data ? `<details class="audit-raw"><summary>все данные</summary><pre>${esc(JSON.stringify({ было: r.old_data ?? undefined, стало: r.new_data ?? undefined }, null, 1))}</pre></details>` : ''}` },
+    ], rows, (r) => (r.action === 'LOGIN_FAILED' || r.action === 'DELETE' ? 'class="row-new"' : ''))}</div>`;
+  $('#a-user', el).value = A.user;
+  $('#a-table', el).value = A.table;
+  for (const [sel, k] of [['#a-from', 'from'], ['#a-to', 'to'], ['#a-user', 'user'], ['#a-table', 'table']]) {
+    $(sel, el).addEventListener('change', (e) => { A[k] = e.target.value; renderAudit(el).catch((x) => showError(x)); });
+  }
+}
+
+// ================= Безопасность: обзор входов, журнал действий, оповещения в Telegram (руководитель) =================
+let secTab = 'overview';
+const uaShort = (ua) => {
+  const s = String(ua ?? '');
+  const os = /Windows/.test(s) ? 'Windows' : /Android/.test(s) ? 'Android' : /iPhone|iPad/.test(s) ? 'iPhone/iPad' : /Mac OS/.test(s) ? 'Mac' : /Linux/.test(s) ? 'Linux' : '';
+  const br = /YaBrowser/.test(s) ? 'Яндекс' : /Edg\//.test(s) ? 'Edge' : /OPR\//.test(s) ? 'Opera' : /Chrome\//.test(s) ? 'Chrome' : /Firefox\//.test(s) ? 'Firefox' : /Safari\//.test(s) ? 'Safari' : '';
+  return [br, os].filter(Boolean).join(', ') || (s ? 'программа / скрипт' : '—');
+};
+
+async function pageSecurity() {
+  const tabs = [['overview', '📊 Обзор'], ['audit', '🧾 Журнал действий'], ['telegram', '✈️ Оповещения в Telegram']];
+  main.innerHTML = `
+    <div class="header"><h1>🛡 Безопасность</h1>
+      <div class="header-right"><div class="tabs">${tabs.map(([k, t]) => `<button class="tab ${k === secTab ? 'active' : ''}" data-sec="${k}">${t}</button>`).join('')}</div></div></div>
+    <div id="sec-body"><p class="empty">Загрузка…</p></div>`;
+  $$('[data-sec]').forEach((b) => b.addEventListener('click', () => { secTab = b.dataset.sec; pageSecurity().catch((x) => showError(x)); }));
+  const el = $('#sec-body');
+  if (secTab === 'audit') return renderAudit(el);
+  if (secTab === 'telegram') return renderTelegram(el);
+  return renderSecOverview(el);
+}
+
+async function renderSecOverview(el) {
+  const [o, s] = await Promise.all([api('/security/overview'), api('/security/settings')]);
+  const tgOn = s.tg_token && s.tg_chat_id;
+  el.innerHTML = `
+    <div class="site-card ${tgOn ? '' : 'sec-warn'}">${tgOn
+      ? `✈️ Оповещения в Telegram включены${s.status?.at ? ` · последнее сообщение ${new Date(s.status.at).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' })} — ${s.status.ok ? 'доставлено' : `<b style="color:var(--red)">ошибка: ${esc(s.status.error)}</b>`}` : ''}`
+      : '⚠️ Оповещения в Telegram не подключены — о попытке взлома вы узнаете, только зайдя сюда. <a href="#" data-go-tg>Подключить →</a>'}</div>
+    <h2 class="sec-h">⛔ Заблокированы сейчас</h2>
+    ${o.blocked.length ? `<div class="table-wrap">${table([
+      { t: 'Адрес', v: (b) => `<code>${esc(b.ip)}</code>` }, { t: 'Неудачных попыток', num: true, v: (b) => b.n },
+      { t: 'До', v: (b) => new Date(b.until).toLocaleTimeString('ru-RU', { timeStyle: 'short' }) },
+      { t: '', v: (b) => `<button class="btn btn-sm" data-unblock="${esc(b.ip)}">Разблокировать</button>` },
+    ], o.blocked)}</div>` : '<p class="muted">Никого. После 10 неудачных попыток вход с адреса блокируется на 15 минут.</p>'}
+    <h2 class="sec-h">🚫 Неудачные входы за 7 дней</h2>
+    ${table([
+      { t: 'Адрес', v: (f) => `<code>${esc(f.ip ?? '—')}</code>` }, { t: 'Попыток', num: true, v: (f) => (f.n >= 5 ? `<b style="color:var(--red)">${f.n}</b>` : f.n) },
+      { t: 'Какие логины пробовали', v: (f) => esc((f.logins ?? []).join(', ') || '—') },
+      { t: 'Последняя', v: (f) => new Date(f.last_at).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' }) },
+    ], o.failed)}
+    <p class="muted">Пара ошибок — обычно опечатка сотрудника. Десятки попыток с чужого адреса или неизвестные логины — кто-то подбирает пароль.</p>
+    <h2 class="sec-h">🔑 Последние входы</h2>
+    ${table([
+      { t: 'Когда', v: (l) => new Date(l.at).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' }) },
+      { t: 'Сотрудник', v: (l) => `${esc(l.full_name ?? '—')}${l.role === 'owner' ? ' <span class="muted">(руководитель)</span>' : ''}` },
+      { t: 'Адрес', v: (l) => `<code>${esc(l.ip ?? '—')}</code>` }, { t: 'Устройство', v: (l) => esc(uaShort(l.ua)) },
+    ], o.logins)}`;
+  $('[data-go-tg]', el)?.addEventListener('click', (e) => { e.preventDefault(); secTab = 'telegram'; pageSecurity().catch((x) => showError(x)); });
+  $$('[data-unblock]', el).forEach((b) => b.addEventListener('click', async () => {
+    try { await api('/security/unblock', { ip: b.dataset.unblock }); toast('Адрес разблокирован', 'success'); await renderSecOverview(el); } catch (x) { showError(x); }
+  }));
+}
+
+async function renderTelegram(el) {
+  const s = await api('/security/settings');
+  const al = s.alerts ?? {};
+  el.innerHTML = `
+    <div class="site-card">
+      <h3>Как подключить (5 минут)</h3>
+      <ol class="sec-steps">
+        <li>В Telegram откройте <b>@BotFather</b> → команда <b>/newbot</b> → придумайте имя. BotFather пришлёт <b>токен</b> вида <code>123456789:AA…</code>.</li>
+        <li>Вставьте токен ниже.</li>
+        <li>Откройте своего бота в Telegram и нажмите <b>Start</b> (или добавьте бота в группу руководства и напишите там любое сообщение).</li>
+        <li>Нажмите <b>«🔎 Найти чат»</b> и выберите чат из списка — ID подставится сам.</li>
+        <li><b>«💾 Сохранить»</b>, затем <b>«✈️ Отправить проверку»</b> — в чат придёт сообщение.</li>
+      </ol>
+    </div>
+    <form id="tg" class="site-card" autocomplete="off">
+      <div class="form-grid">
+        <label class="field"><span>Токен бота ${s.tg_token ? `(сохранён: <code>${esc(s.tg_token)}</code>)` : ''}</span>
+          <input name="tg_token" type="password" autocomplete="off" placeholder="${s.tg_token ? 'оставьте пустым, чтобы не менять' : '123456789:AA…'}"></label>
+        <label class="field"><span>ID чата</span><input name="tg_chat_id" value="${esc(s.tg_chat_id ?? '')}" placeholder="например 123456789 или -100…"></label>
+      </div>
+      <div id="tg-chats"></div>
+      <div class="field"><span>О чём сообщать</span>
+        <div class="perm-checks">
+          <label><input type="checkbox" name="bruteforce" ${al.bruteforce !== false ? 'checked' : ''}> <b>Подбор пароля</b><span class="muted">5 неудачных попыток входа с одного адреса за 15 минут</span></label>
+          <label><input type="checkbox" name="new_ip" ${al.new_ip !== false ? 'checked' : ''}> <b>Вход с нового адреса</b><span class="muted">сотрудник вошёл с адреса, с которого не входил полгода</span></label>
+          <label><input type="checkbox" name="accounts" ${al.accounts !== false ? 'checked' : ''}> <b>Сотрудники и доступы</b><span class="muted">новый сотрудник, права, сброс и смена пароля, отключение</span></label>
+        </div></div>
+      <p class="error"></p>
+      <div class="filters" style="margin:0">
+        <button type="button" class="btn btn-sm" id="tg-find">🔎 Найти чат</button>
+        <button type="submit" class="btn btn-primary btn-sm">💾 Сохранить</button>
+        <button type="button" class="btn btn-sm" id="tg-test" ${s.tg_token && s.tg_chat_id ? '' : 'disabled'}>✈️ Отправить проверку</button>
+        ${s.tg_token ? '<button type="button" class="btn btn-sm" id="tg-off">Отключить</button>' : ''}
+      </div>
+      ${s.status?.at ? `<p class="muted">Последняя отправка: ${new Date(s.status.at).toLocaleString('ru-RU')} — ${s.status.ok ? 'доставлено' : `ошибка: ${esc(s.status.error)}`}</p>` : ''}
+      <p class="muted">Токен — ключ от бота: в программе он показывается только скрытым и в журнал действий не попадает. Если токен утёк — в @BotFather команда /revoke выдаст новый.</p>
+    </form>`;
+  const f = $('#tg', el);
+  $('#tg-find', el).addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    try {
+      const chats = await api('/security/telegram/chats', { tg_token: f.tg_token.value.trim() || null });
+      $('#tg-chats', el).innerHTML = chats.length
+        ? `<div class="tg-chats"><span class="muted">Выберите чат:</span>${chats.map((c) => `<button type="button" class="btn btn-sm" data-chat="${esc(c.id)}">${c.type === 'private' ? '👤' : '👥'} ${esc(c.title)} <span class="muted">${esc(c.id)}</span></button>`).join('')}</div>`
+        : '<p class="error">Боту пока никто не писал. Откройте бота в Telegram, нажмите Start (или напишите в группе, куда его добавили) и нажмите «Найти чат» ещё раз.</p>';
+      $$('[data-chat]', el).forEach((b) => b.addEventListener('click', () => { f.tg_chat_id.value = b.dataset.chat; toast('ID чата подставлен — нажмите «Сохранить»', 'success'); }));
+    } catch (x) { showError(x, $('.error', f)); } finally { e.target.disabled = false; }
+  });
+  onSubmit(f, async (d) => {
+    const body = { tg_chat_id: d.tg_chat_id.trim() || null, alerts: { bruteforce: !!d.bruteforce, new_ip: !!d.new_ip, accounts: !!d.accounts } };
+    if (d.tg_token.trim()) body.tg_token = d.tg_token.trim();
+    await api('/security/settings', body);
+    toast('Сохранено', 'success');
+    await renderTelegram(el);
+  });
+  $('#tg-test', el).addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    try { await api('/security/telegram/test', {}); toast('Проверочное сообщение отправлено — посмотрите в Telegram', 'success'); } catch (x) { showError(x, $('.error', f)); } finally { e.target.disabled = false; }
+  });
+  $('#tg-off', el)?.addEventListener('click', async () => {
+    if (!confirm('Отключить оповещения и удалить токен бота?')) return;
+    try { await api('/security/settings', { tg_token: null, tg_chat_id: null }); toast('Оповещения отключены', 'success'); await renderTelegram(el); } catch (x) { showError(x); }
+  });
+}
+
 // ================= Сотрудники (руководитель) =================
+const permFields = (u) => `
+  <div class="field scope-field" style="grid-column:1/-1"><span>Права (кроме продаж)</span>
+    <div class="perm-checks">${Object.entries(PERMS).map(([k, [t, hint]]) => `<label title="${esc(hint)}"><input type="checkbox" name="perms" value="${k}"
+      ${u.perms?.includes(k) ? 'checked' : ''}> <b>${t}</b><span class="muted">${hint}</span></label>`).join('')}</div></div>`;
+const readPerms = (m) => $$('[name=perms]:checked', m).map((cb) => cb.value);
+const permsText = (u) => (u.role === 'owner' ? 'все' : u.perms?.length ? u.perms.map((k) => PERMS[k][0]).join(', ') : '<span class="muted">только продажи</span>');
 const scopeFields = (u) => `
   <label class="field scope-field"><span>Видит заказы</span><select name="orders_scope">
     ${Object.entries(SCOPES.orders).map(([k, t]) => `<option value="${k}" ${u.orders_scope === k ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
@@ -1549,9 +2141,12 @@ async function pageUsers() {
       { t: 'Логин', v: (u) => (u.login ? esc(u.login) : '<span class="muted">нет входа</span>') },
       { t: 'Видит заказы', v: (u) => (u.role === 'owner' ? 'все' : esc(SCOPES.orders[u.orders_scope])) },
       { t: 'Видит остатки', v: (u) => (u.role === 'owner' ? 'все' : esc(stockCitiesText(u))) },
-      { t: 'Статус', v: (u) => (u.active ? '<span class="badge badge-green">Работает</span>' : '<span class="badge badge-red">Отключён</span>') },
+      { t: 'Права', v: (u) => permsText(u) },
+      { t: 'Статус', v: (u) => (u.active ? '<span class="badge badge-green">Работает</span>' : '<span class="badge badge-red">Отключён</span>')
+          + (u.must_change_password ? '<div class="muted">ждёт смены пароля</div>' : '') },
       { t: '', v: (u) => `${u.role === 'manager' ? `<button class="btn btn-sm" data-access="${u.id}">⚙️ Доступы</button>` : ''}
-          <button class="btn btn-sm" data-pw="${u.id}">🔑 ${u.login ? 'Пароль' : 'Дать доступ'}</button>
+          <button class="btn btn-sm" data-pw="${u.id}">🔑 ${u.login ? 'Логин' : 'Дать доступ'}</button>
+          ${u.login && u.id !== me.id ? `<button class="btn btn-sm" data-reset="${u.id}" title="Выдать временный пароль">♻️ Сбросить пароль</button>` : ''}
           <button class="btn btn-sm" data-active="${u.id}">${u.active ? '⛔ Отключить' : '✅ Включить'}</button>` },
     ], rows)}</div>`;
 
@@ -1564,6 +2159,7 @@ async function pageUsers() {
           <label class="field"><span>Роль</span><select name="role" id="f-role"><option value="manager">Менеджер</option><option value="owner">Руководитель</option></select></label>
           <label class="field" id="f-city-wrap"><span>Город</span><select name="city_id" id="f-city">${opts(dicts.cities)}</select></label>
           ${scopeFields({ orders_scope: 'own', stock_cities: [] })}
+          ${permFields({ perms: [] })}
           <label class="field"><span>Логин *</span><input name="login" required></label>
           <label class="field"><span>Пароль * (от 8 символов)</span><input name="password" type="password" required minlength="8" autocomplete="new-password"></label>
         </div><p class="error"></p></div>
@@ -1576,7 +2172,7 @@ async function pageUsers() {
     markOwnCity(m, $('#f-city', m).value);
     $('#f-city', m).addEventListener('change', (e) => markOwnCity(m, e.target.value));
     onSubmit($('#f', m), async (d) => {
-      await api('/users', { ...d, city_id: Number(d.city_id), stock_cities: readStockCities(m, d.city_id) });
+      await api('/users', { ...d, city_id: Number(d.city_id), stock_cities: readStockCities(m, d.city_id), perms: readPerms(m) });
       await reload(`Сотрудник ${d.full_name} добавлен, логин: ${d.login.trim().toLowerCase()}`);
     });
   });
@@ -1595,17 +2191,37 @@ async function pageUsers() {
     });
   }));
 
+  // Сброс: сервер придумывает временный пароль, показываем его один раз — руководитель передаёт сотруднику
+  $$('[data-reset]').forEach((b) => b.addEventListener('click', async () => {
+    const u = rows.find((x) => x.id === Number(b.dataset.reset));
+    if (!b.dataset.sure) { b.dataset.sure = '1'; b.textContent = 'Точно сбросить?'; return; }
+    try {
+      const { password } = await api(`/users/${u.id}/reset-password`, {});
+      openModal(`${modalHead(`Пароль сброшен: ${esc(u.full_name)}`)}
+        <div class="modal-body">
+          <p>Передайте сотруднику логин и временный пароль. При входе программа попросит задать свой пароль.</p>
+          <div class="temp-pw"><span>Логин: <b>${esc(u.login)}</b></span><span>Пароль: <b id="tmp-pw">${esc(password)}</b></span>
+            <button type="button" class="btn btn-sm" id="tmp-copy">📋 Скопировать</button></div>
+          <p class="muted">Пароль показан один раз. Прежний вход сотрудника на всех устройствах закрыт.</p>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn-primary" data-close>Готово</button></div>`, true);
+      $('#tmp-copy').addEventListener('click', () => navigator.clipboard?.writeText(`Логин: ${u.login}\nПароль: ${password}`)
+        .then(() => toast('Скопировано', 'success'), () => toast('Не удалось скопировать — перепишите вручную', 'error')));
+      await pageUsers();
+    } catch (x) { showError(x); }
+  }));
+
   $$('[data-access]').forEach((b) => b.addEventListener('click', () => {
     const u = rows.find((x) => x.id === Number(b.dataset.access));
     const m = openModal(`${modalHead(`Доступы: ${esc(u.full_name)} (${esc(u.city)})`)}
       <form id="f" style="display:contents"><div class="modal-body">
-        <div class="form-grid">${scopeFields(u)}</div>
-        <p class="muted">Отменять менеджер может только свои заказы, даже если видит чужие. Закуп и маржу менеджеры не видят никогда.</p>
+        <div class="form-grid">${scopeFields(u)}${permFields(u)}</div>
+        <p class="muted">Отменять менеджер может только свои заказы, даже если видит чужие. Закуп и маржу, сотрудников и их доступы видит только руководитель.</p>
         <p class="error"></p></div>
       <div class="modal-footer"><button type="button" class="btn" data-close>Отмена</button><button type="submit" class="btn btn-primary">Сохранить</button></div></form>`, true);
     markOwnCity(m, u.city_id);
     onSubmit($('#f', m), async (d) => {
-      await api(`/users/${u.id}/access`, { orders_scope: d.orders_scope, stock_cities: readStockCities(m, u.city_id) });
+      await api(`/users/${u.id}/access`, { orders_scope: d.orders_scope, stock_cities: readStockCities(m, u.city_id), perms: readPerms(m) });
       await reload(`${u.full_name}: доступы сохранены`);
     });
   }));
@@ -1728,13 +2344,13 @@ async function pageReviews() {
       { t: 'Оценка', v: (r) => stars(r.rating) },
       { t: 'Отзыв', v: (r) => `<div class="review-text">${esc(r.body)}</div>` },
       { t: 'Статус', v: (r) => badgeOf(...REVIEW_STATUS[r.status]) + (r.moderator ? `<div class="muted">${esc(r.moderator)}</div>` : '') },
-      { t: '', v: (r) => (isOwner() ? `<div class="row-actions" style="margin:0">
+      { t: '', v: (r) => (can('reviews') ? `<div class="row-actions" style="margin:0">
           ${r.status !== 'approved' ? `<button class="btn btn-sm btn-primary" data-rset="approved" data-id="${r.id}">✓ Опубликовать</button>` : ''}
           ${r.status !== 'rejected' ? `<button class="btn btn-sm" data-rset="rejected" data-id="${r.id}">✕ Отклонить</button>` : ''}
           <button class="btn btn-sm" data-rdel="${r.id}" title="Удалить совсем">🗑</button></div>` : '') },
     ], rows, (r) => (r.status === 'new' ? 'class="row-new"' : ''))}</div>
     <p class="muted">Отзывы оставляют покупатели внизу страницы товара. На сайте — только опубликованные: под товаром и случайные на главной.
-      ${isOwner() ? 'Отклонённый отзыв можно опубликовать позже; удалённый — не вернуть.' : 'Публикует отзывы руководитель.'}</p>`;
+      ${can('reviews') ? 'Отклонённый отзыв можно опубликовать позже; удалённый — не вернуть.' : 'Публикует отзывы руководитель или сотрудник с правом «Отзывы».'}</p>`;
 
   const reload = async (msg) => { toast(msg, 'success'); await refreshLeadCount(); await pageReviews(); };
   $$('[data-rtab]').forEach((b) => b.addEventListener('click', () => { reviewTab = b.dataset.rtab; pageReviews().catch((x) => showError(x)); }));
@@ -1778,6 +2394,7 @@ function contentCards(kind, rows, fields, o, reload) {
       <h3>${o.head(r)}</h3>
       <div class="form-grid" style="grid-template-columns:repeat(auto-fill,minmax(220px,1fr))">
         ${fields.map((fl) => fieldHtml(r, fl, o.locked?.(r, fl[0]))).join('')}</div>
+      ${o.extra?.(r) ?? ''}
       <div class="filters" style="margin:0"><button type="submit" class="btn btn-primary btn-sm">💾 Сохранить</button>
         ${o.canDelete?.(r) ? `<button type="button" class="btn btn-sm" data-del="${r.id}">🗑 Удалить</button>` : ''}<span class="error"></span></div>
     </form>`).join('');
@@ -1844,7 +2461,7 @@ async function pageBranches() {
 }
 
 // ================= Сайт: страницы, вопросы-ответы, тексты категорий =================
-let siteKind = 'pages';
+let siteKind = 'slides';
 const PAGE_FIELDS = [
   ['title', 'Заголовок', ''], ['title_kk', 'Тақырып (каз.)', ''], ['slug', 'Адрес страницы', 'o-nas'], ['sort_order', 'Порядок в подвале', '100', 'num'],
   ['published', 'Опубликована', '', 'check'], ['in_footer', 'Ссылка в подвале сайта', '', 'check'],
@@ -1857,14 +2474,35 @@ const FAQ_FIELDS = [
   ['question', 'Вопрос', '', 'wide'], ['answer', 'Ответ', '', 'area'], ['question_kk', 'Сұрақ (каз.)', '', 'wide'], ['answer_kk', 'Жауап (каз.)', '', 'area'],
 ];
 const CAT_FIELDS = [['name_kk', 'Атауы (каз.)', ''], ['intro', 'Текст над товарами', '', 'area'], ['intro_kk', 'Мәтін (каз.)', '', 'area']];
-const SITE_TABS = [['pages', 'Страницы'], ['faq', 'Вопросы и ответы'], ['categories', 'Тексты категорий']];
+const SLIDE_FIELDS = [
+  ['title', 'Заголовок *', 'Новая коллекция стульев'], ['title_kk', 'Тақырып (каз.)', ''],
+  ['text', 'Текст', '1–2 предложения под заголовком', 'area'], ['text_kk', 'Мәтін (каз.)', '', 'area'],
+  ['button_text', 'Надпись на кнопке', 'Смотреть'], ['button_text_kk', 'Батырма (каз.)', 'Қарау'],
+  ['link', 'Ссылка кнопки', '/catalog/stulya/ или https://…'], ['sort_order', 'Порядок', '0', 'num'], ['published', 'Показывать на сайте', '', 'check'],
+];
+const SITE_TABS = [['slides', 'Слайдер'], ['pages', 'Страницы'], ['faq', 'Вопросы и ответы'], ['categories', 'Тексты категорий']];
+// Фото или видео слайда: превью и загрузка (файл уходит сразу, остальные поля — кнопкой «Сохранить»)
+const slideMedia = (r) => `<div class="slide-media-box">
+  <div class="slide-preview">${r.media_type === 'video' ? `<video src="${esc(r.media_url)}" muted loop autoplay playsinline></video>`
+    : r.media_type === 'image' ? `<img src="${esc(r.media_url)}" alt="">` : '<span class="muted">Нет фото или видео — будет чёрный фон</span>'}</div>
+  <div class="filters" style="margin:0">
+    <label class="btn btn-sm">⬆ ${r.media_url ? 'Заменить' : 'Загрузить'} фото или видео
+      <input type="file" hidden data-media="${r.id}" accept="image/jpeg,image/png,image/webp,video/mp4,video/webm"></label>
+    ${r.media_url ? `<button type="button" class="btn btn-sm" data-media-del="${r.id}">✕ Убрать</button>` : ''}
+    <span class="muted">Фото JPG/PNG/WebP до 10 МБ (лучше горизонтальное, от 1920 px). Видео MP4/WebM до 50 МБ, 10–30 секунд, без звука.</span>
+  </div></div>`;
 
 async function pageSite() {
   const rows = await api('/site-info/' + siteKind);
   if (siteKind === 'faq') sitePages = await api('/site-info/pages');
   const reload = () => pageSite();
   const pageName = (id) => (id ? `Страница «${esc(sitePages.find((pg) => pg.id === id)?.title ?? '?')}»` : 'Общие');
-  const [cards, bind] = siteKind === 'pages'
+  const [cards, bind] = siteKind === 'slides'
+    ? contentCards('slides', rows, SLIDE_FIELDS, {
+      head: (r) => `${esc(r.title)} ${r.published ? '' : badgeOf('Скрыт', 'gray')} ${r.media_type === 'video' ? badgeOf('Видео', 'blue') : ''}`,
+      extra: slideMedia, canDelete: () => true,
+    }, reload)
+    : siteKind === 'pages'
     ? contentCards('pages', rows, PAGE_FIELDS, {
       head: (r) => `${esc(r.title)} <a class="muted" href="/${esc(r.slug)}/" target="_blank" rel="noopener">/${esc(r.slug)}/ ↗</a>
         ${r.system ? badgeOf('На неё ссылается сайт: адрес не меняется', 'blue') : ''} ${r.published ? '' : badgeOf('Скрыта', 'gray')}`,
@@ -1877,6 +2515,9 @@ async function pageSite() {
       }, reload)
       : contentCards('categories', rows, CAT_FIELDS, { head: (r) => esc(r.name) }, reload);
   const help = {
+    slides: `Слайды показываются на главной вместо первого экрана, по порядку, смена раз в 7 секунд. Пока нет ни одного показанного слайда — на главной обычный первый экран.
+      Кнопка появится, если заполнены надпись и ссылка. Ссылка — адрес на сайте (<b>/catalog/stoly/</b>) или внешний <b>https://…</b>.
+      Текст лучше короткий: на телефоне он ложится поверх фото. Пустые казахские поля заменятся русским текстом.`,
     pages: `Оформление текста: пустая строка — новый абзац; <b>## Подзаголовок</b>; строки с <b>- </b> — список; <b>**жирный**</b>;
       ссылка — <b>[текст](/delivery/)</b> или <b>[текст](https://…)</b>. {site} заменяется названием магазина. HTML не поддерживается — так безопаснее.
       Пустые казахские поля сайт заменит русским текстом. У «Доставки» списки способов и салоны подставляются сами, у «Контактов» — салоны.`,
@@ -1887,6 +2528,7 @@ async function pageSite() {
   main.innerHTML = `
     <div class="header"><h1>🌐 Сайт</h1>
       <div class="header-right"><a class="btn btn-sm" href="/" target="_blank" rel="noopener">Открыть сайт ↗</a>
+        ${siteKind === 'slides' ? '<button class="btn btn-primary btn-sm" id="s-new">➕ Новый слайд</button>' : ''}
         ${siteKind === 'pages' ? '<button class="btn btn-primary btn-sm" id="s-new">➕ Новая страница</button>' : ''}
         ${siteKind === 'faq' ? '<button class="btn btn-primary btn-sm" id="s-new">➕ Новый вопрос</button>' : ''}
         <div class="tabs">${SITE_TABS.map(([k, t]) => `<button class="tab ${k === siteKind ? 'active' : ''}" data-skind="${k}">${t}</button>`).join('')}</div></div></div>
@@ -1894,7 +2536,27 @@ async function pageSite() {
     ${cards || '<p class="empty">Пока пусто</p>'}`;
   bind();
   $$('[data-skind]').forEach((b) => b.addEventListener('click', () => { siteKind = b.dataset.skind; pageSite().catch((x) => showError(x)); }));
-  $('#s-new')?.addEventListener('click', () => (siteKind === 'pages'
+  // Загрузка фото/видео слайда — сразу после выбора файла
+  $$('[data-media]').forEach((inp) => inp.addEventListener('change', async () => {
+    const f = inp.files[0];
+    if (!f) return;
+    const label = inp.closest('label');
+    label.classList.add('loading');
+    label.firstChild.textContent = '⏳ Загрузка… ';
+    try {
+      const fd = new FormData();
+      fd.append('file', f);
+      await api(`/slides/${inp.dataset.media}/media`, fd);
+      toast('Файл загружен. Сайт обновится в течение 30 секунд', 'success');
+      await reload();
+    } catch (x) { showError(x); await reload(); }
+  }));
+  $$('[data-media-del]').forEach((b) => b.addEventListener('click', async () => {
+    try { await api(`/slides/${b.dataset.mediaDel}/media/delete`, {}); toast('Файл убран', 'success'); await reload(); } catch (x) { showError(x); }
+  }));
+  $('#s-new')?.addEventListener('click', () => (siteKind === 'slides'
+    ? openAdd('Новый слайд', 'slides', SLIDE_FIELDS.filter(([k]) => k !== 'published'), reload)
+    : siteKind === 'pages'
     ? openAdd('Новая страница', 'pages', [['title', 'Заголовок *', 'О компании'], ['slug', 'Адрес страницы *', 'o-kompanii'], ['body', 'Текст', '', 'big']], reload, 'title')
     : openAdd('Новый вопрос', 'faq', [['page_id', 'Где показывать', '', 'page'], ['question', 'Вопрос *', ''], ['answer', 'Ответ *', '', 'area'],
       ['question_kk', 'Сұрақ (каз.)', ''], ['answer_kk', 'Жауап (каз.)', '', 'area']], reload)));

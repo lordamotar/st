@@ -45,6 +45,72 @@
     document.querySelectorAll('.thumbs button').forEach((x) => x.classList.toggle('on', x === b));
   }));
 
+  // Слайдер главной: смена раз в 7 секунд, пауза при наведении и фокусе, без автосмены при «уменьшить движение».
+  // Видео играет только на видимом слайде.
+  const slider = $('[data-slider]');
+  if (slider) {
+    const slides = [...slider.querySelectorAll('.slide')];
+    const dots = [...slider.querySelectorAll('[data-go]')];
+    let cur = 0;
+    let timer = null;
+    const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const go = (i) => {
+      cur = (i + slides.length) % slides.length;
+      slides.forEach((s, k) => {
+        const on = k === cur;
+        s.classList.toggle('on', on);
+        if (on) s.removeAttribute('aria-hidden'); else s.setAttribute('aria-hidden', 'true');
+        s.querySelectorAll('a').forEach((a) => { if (on) a.removeAttribute('tabindex'); else a.tabIndex = -1; });
+        const v = s.querySelector('video');
+        if (v) { if (on) { v.preload = 'auto'; v.play().catch(() => {}); } else v.pause(); }
+      });
+      dots.forEach((d, k) => d.setAttribute('aria-current', k === cur));
+    };
+    const stop = () => { clearInterval(timer); timer = null; };
+    const play = () => { if (!calm && slides.length > 1 && !timer) timer = setInterval(() => go(cur + 1), 7000); };
+    slider.classList.add('js');
+    $('[data-prev]', slider)?.addEventListener('click', () => { go(cur - 1); stop(); play(); });
+    $('[data-next]', slider)?.addEventListener('click', () => { go(cur + 1); stop(); play(); });
+    dots.forEach((d) => d.addEventListener('click', () => { go(Number(d.dataset.go)); stop(); play(); }));
+    slider.addEventListener('mouseenter', stop);
+    slider.addEventListener('mouseleave', play);
+    slider.addEventListener('focusin', stop);
+    slider.addEventListener('focusout', play);
+    document.addEventListener('visibilitychange', () => (document.hidden ? stop() : play()));
+    // Свайп на телефоне
+    let x0 = null;
+    slider.addEventListener('touchstart', (e) => { x0 = e.touches[0].clientX; }, { passive: true });
+    slider.addEventListener('touchend', (e) => {
+      if (x0 === null) return;
+      const dx = e.changedTouches[0].clientX - x0;
+      if (Math.abs(dx) > 40) { go(cur + (dx < 0 ? 1 : -1)); stop(); play(); }
+      x0 = null;
+    });
+    play();
+  }
+
+  // Контакты: вкладки городов. Открытый город — в адресе (#semey), ссылку можно отправить клиенту.
+  // У панелей id другие (salon-…), поэтому браузер не прокручивает страницу к ним — вкладки остаются на виду.
+  const tabs = $('[data-tabs]');
+  if (tabs) {
+    const links = [...tabs.querySelectorAll('[role=tab]')];
+    const panels = [...tabs.querySelectorAll('[role=tabpanel]')];
+    const show = (slug) => {
+      const id = (panels.find((p) => p.dataset.slug === slug) ?? panels.find((p) => p.dataset.first === 'true'))?.dataset.slug;
+      panels.forEach((p) => { p.hidden = p.dataset.slug !== id; });
+      links.forEach((a) => { const on = a.dataset.slug === id; a.classList.toggle('on', on); a.setAttribute('aria-selected', on); });
+    };
+    tabs.classList.add('js');
+    links.forEach((a) => a.addEventListener('click', (e) => {
+      e.preventDefault();
+      const slug = a.dataset.slug;
+      history.replaceState(null, '', '#' + slug);
+      show(slug);
+    }));
+    window.addEventListener('hashchange', () => show(location.hash.slice(1)));
+    show(location.hash.slice(1));
+  }
+
   // Отзыв без перезагрузки страницы: публикуется после проверки руководителем
   const rf = $('#review-form');
   if (rf) {

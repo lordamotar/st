@@ -26,20 +26,24 @@ const ICON = `/assets/icon.png?v=${ver('icon.png')}`;
 
 // ---------- Данные ----------
 type Row = Record<string, any>;
-type Data = { cities: Row[]; cats: Row[]; products: Row[]; refs: Row[]; pages: Row[]; faq: Row[]; reviews: Row[] };
+type Data = { cities: Row[]; cats: Row[]; products: Row[]; refs: Row[]; pages: Row[]; faq: Row[]; reviews: Row[]; slides: Row[] };
 
 // Каталог маленький и меняется редко: держим в памяти 30 секунд, чтобы не ходить в базу на каждый запрос
 let cache: { at: number; data: Data } | null = null;
+// Невидимые символы попадают в адрес при копировании из 2ГИС — убираем, чтобы их не было в разметке и картах
+const cleanText = (v: string | null) => v?.replace(/[\u200B-\u200D\uFEFF]/g, '').trim() || null;
 async function data(): Promise<Data> {
   if (cache && Date.now() - cache.at < 30_000) return cache.data;
   const d = await withUser(null, async (c) => ({
-    cities: (await c.query('SELECT * FROM v_site_cities ORDER BY id')).rows,
+    cities: (await c.query('SELECT * FROM v_site_cities ORDER BY id')).rows
+      .map((x) => ({ ...x, address: cleanText(x.address), address_kk: cleanText(x.address_kk) })),
     cats: (await c.query('SELECT * FROM v_catalog_categories ORDER BY sort_order, name')).rows,
     products: (await c.query('SELECT * FROM v_catalog ORDER BY category_sort, sort_order, name')).rows,
     refs: (await c.query('SELECT * FROM v_site_refs ORDER BY kind, id')).rows,
     pages: (await c.query('SELECT * FROM v_site_pages ORDER BY sort_order, id')).rows,
     faq: (await c.query('SELECT * FROM v_site_faq ORDER BY sort_order, id')).rows,
     reviews: (await c.query('SELECT * FROM v_site_reviews ORDER BY created_at DESC, id DESC')).rows,
+    slides: (await c.query('SELECT * FROM v_site_slides ORDER BY sort_order, id')).rows,
   }));
   cache = { at: Date.now(), data: d };
   return d;
@@ -346,12 +350,19 @@ const pageSeo = (pg: Row | undefined, l: Lang, title: string, desc: string) => (
   desc: (pg && loc(l, pg.seo_description ?? '', pg.seo_description_kk)) || desc,
 });
 
-function salonCard(c: Row, l: Lang, withLink = true) {
+// Карта салона (Яндекс, без ключа): точка по координатам из «Филиалов», иначе поиск по адресу
+function salonMap(c: Row, l: Lang, addr: string | null) {
+  const src = c.lat && c.lng ? `https://yandex.kz/map-widget/v1/?ll=${c.lng},${c.lat}&z=16&pt=${c.lng},${c.lat},pm2rdm`
+    : addr ? `https://yandex.kz/map-widget/v1/?text=${encodeURIComponent(`${c.name}, ${addr}`)}&z=16` : null;
+  return src ? `<iframe class="salon-map" src="${esc(src)}" title="${esc(`${T[l].onMap}: ${cityName(c, l)}`)}" loading="lazy" referrerpolicy="no-referrer-when-downgrade" allowfullscreen></iframe>` : '';
+}
+
+function salonCard(c: Row, l: Lang) {
   const t = T[l];
   const addr = c.address ? loc(l, c.address, c.address_kk) : null;
   const row = (label: string, value: string) => `<div><dt>${label}</dt><dd>${value}</dd></div>`;
   return `<article class="salon">
-    <h3>${withLink ? `<a href="${U.city(l, c.slug)}">${esc(cityName(c, l))}</a>` : esc(cityName(c, l))}</h3>
+    <h3>${esc(cityName(c, l))}</h3>
     <dl class="salon-info">
       ${addr ? row(t.address, esc(addr)) : ''}
       ${c.phone ? row(t.phone, `<a href="${phoneHref(c.phone)}">${phoneText(c.phone)}</a>`) : ''}
@@ -361,7 +372,8 @@ function salonCard(c: Row, l: Lang, withLink = true) {
     ${c.whatsapp || c.map_url ? `<p class="salon-actions">
       ${c.whatsapp ? `<a class="btn btn-wa" href="${waHref(c.whatsapp)}" rel="nofollow noopener" target="_blank">${t.writeWhatsapp}</a>` : ''}
       ${c.map_url ? `<a class="btn" href="${esc(c.map_url)}" rel="noopener" target="_blank">${t.onMap}</a>` : ''}
-    </p>` : ''}</article>`;
+    </p>` : ''}
+    ${salonMap(c, l, addr)}</article>`;
 }
 
 // «Mo-Su 10:00-20:00» → «Пн–Вс 10:00–20:00»
@@ -375,17 +387,48 @@ function humanHours(s: string, l: Lang) {
 const shuffle = <X>(a: X[]) => a.map((x) => [Math.random(), x] as const).sort((x, y) => x[0] - y[0]).map((x) => x[1]);
 
 // ---------- Страницы ----------
+// Слайдер главной (раздел «🌐 Сайт → Слайдер»). Заголовок страницы (h1) остаётся поисковым — над слайдами,
+// заголовки слайдов — h2. Без JavaScript виден первый слайд.
+function slider(l: Lang, d: Data, h1: string) {
+  const t = T[l];
+  const n = d.slides.length;
+  return `<section class="slider" data-slider aria-roledescription="carousel" aria-label="${esc(SITE_NAME)}">
+    <div class="slider-h1 wrap"><h1>${esc(h1)}</h1></div>
+    ${d.slides.map((s, i) => {
+      const media = s.media_type === 'video'
+        ? `<video class="slide-media" src="${esc(s.media_url)}" muted loop playsinline ${i === 0 ? 'autoplay preload="auto"' : 'preload="none"'} aria-hidden="true"></video>`
+        : s.media_type === 'image'
+          ? `<img class="slide-media" src="${esc(s.media_url)}" alt="" ${i === 0 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async">`
+          : '';
+      const btn = loc(l, s.button_text ?? '', s.button_text_kk);
+      const text = loc(l, s.text ?? '', s.text_kk);
+      return `<div class="slide ${i === 0 ? 'on' : ''}" role="group" aria-roledescription="slide" aria-label="${t.slideOf(i + 1, n)}" ${i === 0 ? '' : 'aria-hidden="true"'}>
+        ${media}<div class="slide-shade"></div>
+        <div class="wrap slide-body">
+          <h2 class="slide-title">${esc(loc(l, s.title, s.title_kk))}</h2>
+          ${text ? `<p class="slide-text">${esc(text)}</p>` : ''}
+          ${btn && s.link ? `<p><a class="btn btn-accent" href="${esc(s.link)}" ${s.link.startsWith('http') ? 'rel="noopener" target="_blank"' : ''} ${i === 0 ? '' : 'tabindex="-1"'}>${esc(btn)}</a></p>` : ''}
+        </div></div>`;
+    }).join('')}
+    ${n > 1 ? `<div class="slider-nav wrap">
+      <button type="button" class="slider-arrow" data-prev aria-label="${t.slidePrev}">‹</button>
+      <div class="slider-dots">${d.slides.map((_, i) => `<button type="button" data-go="${i}" aria-label="${t.slideOf(i + 1, n)}" ${i === 0 ? 'aria-current="true"' : ''}></button>`).join('')}</div>
+      <button type="button" class="slider-arrow" data-next aria-label="${t.slideNext}">›</button>
+    </div>` : ''}
+  </section>`;
+}
+
 function pageHome(l: Lang, d: Data) {
   const t = T[l];
   const citiesIn = joinList(d.cities.map((c) => (l === 'kk' ? cityName(c, l) : cityIn(c, l))), l);
   const faq = commonFaq(l, d);
   const body = `
-    <section class="hero"><div class="hero-text">
+    ${d.slides.length ? slider(l, d, t.heroTitle(citiesIn)) : `<section class="hero"><div class="hero-text">
       <p class="eyebrow">${esc(SITE_NAME)}</p>
       <h1>${esc(t.heroTitle(citiesIn))}</h1>
       <p class="lead-text">${t.heroText}</p>
-      <p class="hero-actions"><a class="btn btn-accent" href="${U.catalog(l)}">${t.toCatalog}</a> <a class="btn btn-ghost" href="#lead">${t.leadTitle}</a></p>
-    </div><img class="hero-art" src="${LOGO}" alt="" width="512" height="512" fetchpriority="high"></section>
+      <p class="hero-actions"><a class="btn btn-accent" href="${U.catalog(l)}">${t.toCatalog}</a> <a class="btn btn-ghost" href="${U.contacts(l)}">${t.leadTitle}</a></p>
+    </div><img class="hero-art" src="${LOGO}" alt="" width="512" height="512" fetchpriority="high"></section>`}
     <section class="block"><h2>${t.categories}</h2><div class="cats">${d.cats.map((c) => {
       const inCat = d.products.filter((p) => p.category_slug === c.slug);
       const prices = inCat.map((p) => Number(p.price_from));
@@ -399,10 +442,8 @@ function pageHome(l: Lang, d: Data) {
     <section class="block"><h2>${t.popular}</h2>${grid(d.products.slice(0, 8), l, d)}
       <p class="block-more"><a class="btn" href="${U.catalog(l)}">${t.toCatalog}</a></p></section>
     <section class="block band"><h2>${t.howToBuy}</h2><ol class="steps">${t.steps.map(([h, p]) => `<li><b>${h}</b><span>${p}</span></li>`).join('')}</ol></section>
-    <section class="block"><h2>${t.ourSalons}</h2><div class="salons">${d.cities.map((c) => salonCard(c, l)).join('')}</div></section>
     ${d.reviews.length ? `<section class="block reviews-home"><h2>${t.reviewsHome}</h2><div class="review-list">${shuffle(d.reviews).slice(0, 6).map((r) => reviewCard(r, l, true)).join('')}</div></section>` : ''}
-    ${faqBlock(faq, l)}
-    ${leadForm(l, d)}`;
+    ${faqBlock(faq, l)}`;
   return layout({
     lang: l, path: '/', d, body,
     title: t.title.home(SITE_NAME, joinList(d.cities.map((c) => (l === 'kk' ? cityName(c, l) : cityIn(c, l))), l)),
@@ -424,8 +465,7 @@ function pageCatalog(l: Lang, d: Data, cat?: Row) {
       <a class="chip ${cat ? '' : 'on'}" href="${U.catalog(l)}">${t.allProducts} <span>${d.products.length}</span></a>${d.cats.map((c) => `<a class="chip ${c.slug === cat?.slug ? 'on' : ''}" href="${U.cat(l, c.slug)}">${esc(catName(c, l))} <span>${c.products_count}</span></a>`).join('')}</div>
     ${grid(products, l, d)}
     ${cat ? `<section><h2>${t.ourSalons}</h2><div class="chips">${d.cities.map((c) =>
-      `<a class="chip" href="${U.cityCat(l, c.slug, cat.slug)}">${esc(t.catIn(catName(cat, l), cityIn(c, l)))}</a>`).join('')}</div></section>` : ''}
-    ${leadForm(l, d)}`;
+      `<a class="chip" href="${U.cityCat(l, c.slug, cat.slug)}">${esc(t.catIn(catName(cat, l), cityIn(c, l)))}</a>`).join('')}</div></section>` : ''}`;
   return layout({
     lang: l, path: cat ? `/catalog/${cat.slug}/` : '/catalog/', d, body,
     title: cat ? t.title.category(catName(cat, l), from, SITE_NAME) : t.title.catalog(SITE_NAME),
@@ -575,7 +615,7 @@ function pageCity(l: Lang, d: Data, c: Row, cat?: Row) {
   if (cat) trail.push([t.catIn(catName(cat, l), inCity), U.cityCat(l, c.slug, cat.slug)]);
   const catsHere = d.cats.filter((k) => d.products.some((p) => p.category_slug === k.slug && p.city_ids.includes(c.id)));
   const body = `${pageHead(trail, cat ? t.catIn(catName(cat, l), inCity) : t.furnitureIn(inCity))}
-    ${cat ? '' : `<div class="salons">${salonCard(c, l, false)}</div>`}
+    ${cat ? '' : `<div class="salons salon-one">${salonCard(c, l)}</div>`}
     ${catsHere.length ? `<div class="chips">${catsHere.map((k) => `<a class="chip ${k.slug === cat?.slug ? 'on' : ''}" href="${U.cityCat(l, c.slug, k.slug)}">${esc(catName(k, l))}</a>`).join('')}</div>` : ''}
     <h2>${esc(t.inCityStock(inCity))}</h2>
     ${here.length ? grid(here, l, d) : `<p class="muted">${t.emptyCityCat}</p>`}
@@ -604,10 +644,53 @@ function pageDelivery(l: Lang, d: Data) {
     <div class="two-col"><section><h2>${t.deliveryMethods}</h2>${list('delivery')}</section>
     <section><h2>${t.payment}</h2>${list('payment')}</section></div>
     ${pageBody(pg, l) ? `<div class="prose">${prose(pageBody(pg, l))}</div>` : ''}
-    <section><h2>${t.ourSalons}</h2><div class="salons">${d.cities.map((c) => salonCard(c, l)).join('')}</div></section>
-    ${faqBlock(faq, l)}${leadForm(l, d)}`;
+    <p class="more-link">${t.pickupFrom}: <a href="${U.contacts(l)}">${esc(pageTitle(d, 'contacts', l))} →</a></p>
+    ${faqBlock(faq, l)}`;
   return layout({ lang: l, path: '/delivery/', d, body, ...pageSeo(pg, l, title, t.desc.delivery),
     ld: [crumbsLd(trail), ...(faq.length ? [faqLd(faq)] : [])] });
+}
+
+// Соцсети из .env (SITE_SOCIAL): «Instagram · stoly_sklad.semey»
+const socialLabel = (u: string) => {
+  try {
+    const x = new URL(u);
+    const site = x.hostname.replace(/^www\./, '').split('.')[0];
+    const handle = x.pathname.split('/').filter(Boolean)[0];
+    return `${site.charAt(0).toUpperCase()}${site.slice(1)}${handle ? ` · ${handle}` : ''}`;
+  } catch { return u; }
+};
+
+// Контакты: названия городов — вкладки; под выбранной — данные салона и большая карта.
+// Без JavaScript видны все города подряд (их же читают поисковики).
+function contactTabs(l: Lang, d: Data) {
+  const t = T[l];
+  const has = (c: Row) => c.address || c.phone || c.opening_hours;
+  const first = d.cities.find(has) ?? d.cities[0];
+  const row = (label: string, value: string) => `<div><dt>${label}</dt><dd>${value}</dd></div>`;
+  return `<div class="ctabs" data-tabs>
+    <div class="ctabs-list" role="tablist" aria-label="${t.ourSalons}">${d.cities.map((c) =>
+      `<a href="#${c.slug}" role="tab" id="tab-${c.slug}" aria-controls="salon-${c.slug}" data-slug="${c.slug}" aria-selected="${c === first}" class="ctab ${c === first ? 'on' : ''}">${esc(cityName(c, l))}</a>`).join('')}</div>
+    ${d.cities.map((c) => {
+      const addr = c.address ? loc(l, c.address, c.address_kk) : null;
+      return `<section class="ctab-panel" id="salon-${c.slug}" data-slug="${c.slug}" role="tabpanel" aria-labelledby="tab-${c.slug}" data-first="${c === first}">
+        <h2>${esc(t.salonIn(cityIn(c, l)))}</h2>
+        ${has(c) ? `<dl class="salon-info">
+          ${addr ? row(t.address, esc(addr)) : ''}
+          ${c.phone ? row(t.phone, `<a href="${phoneHref(c.phone)}">${phoneText(c.phone)}</a>`) : ''}
+          ${c.whatsapp ? row('WhatsApp', `<a href="${waHref(c.whatsapp)}" rel="nofollow noopener" target="_blank">${phoneText(c.whatsapp)}</a>`) : ''}
+          ${c.opening_hours ? row(t.hours, esc(humanHours(c.opening_hours, l))) : ''}
+          ${SOCIAL.length ? row(t.socials, SOCIAL.map((u) => `<a href="${esc(u)}" rel="noopener" target="_blank">${esc(socialLabel(u))}</a>`).join('<br>')) : ''}
+        </dl>` : `<p class="muted">${t.askManager}</p>`}
+        <p class="salon-actions">
+          ${c.phone ? `<a class="btn btn-primary" href="${phoneHref(c.phone)}">${t.callUs}</a>` : ''}
+          ${c.whatsapp ? `<a class="btn btn-wa" href="${waHref(c.whatsapp)}" rel="nofollow noopener" target="_blank">${t.writeWhatsapp}</a>` : ''}
+          ${c.map_url ? `<a class="btn" href="${esc(c.map_url)}" rel="noopener" target="_blank">${t.onMap}</a>` : ''}
+          <a class="btn" href="${U.city(l, c.slug)}">${t.catalog} — ${esc(cityName(c, l))}</a>
+        </p>
+        ${salonMap(c, l, addr)}
+      </section>`;
+    }).join('')}
+  </div>`;
 }
 
 function pageContacts(l: Lang, d: Data) {
@@ -620,7 +703,7 @@ function pageContacts(l: Lang, d: Data) {
     <div class="contact">
       <div class="contact-info">
         ${pageBody(pg, l) ? `<div class="prose">${prose(pageBody(pg, l))}</div>` : ''}
-        <div class="salons salons-list">${d.cities.map((c) => salonCard(c, l)).join('')}</div>
+        ${contactTabs(l, d)}
       </div>
       ${leadForm(l, d)}
     </div>${faqBlock(faq, l)}`;
@@ -636,8 +719,7 @@ function pageStatic(l: Lang, d: Data, pg: Row) {
   const faq = faqOf(d, l, pg.id);
   const trail: [string, string][] = [[t.home, U.home(l)], [title, U.page(l, pg.slug)]];
   const text = pageBody(pg, l);
-  const body = `${pageHead(trail, title)}<div class="prose">${prose(text)}</div>${faqBlock(faq, l)}
-    ${pg.slug === 'privacy' ? '' : leadForm(l, d)}`;
+  const body = `${pageHead(trail, title)}<div class="prose">${prose(text)}</div>${faqBlock(faq, l)}`;
   const firstPara = text.replaceAll('{site}', SITE_NAME).replace(/^##.*$/gm, '').replace(/[*[\]]|\(.*?\)/g, '').trim().split(/\n/)[0]?.slice(0, 160) ?? '';
   return layout({ lang: l, path: `/${pg.slug}/`, d, body, ...pageSeo(pg, l, title, firstPara || title),
     ld: [crumbsLd(trail), ...(faq.length ? [faqLd(faq)] : [])] });

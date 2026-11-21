@@ -1,15 +1,17 @@
-import Fastify, { type FastifyRequest } from 'fastify';
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import cookie from '@fastify/cookie';
 import staticFiles from '@fastify/static';
 import multipart from '@fastify/multipart';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { unlink } from 'node:fs/promises';
+import { randomInt, randomUUID } from 'node:crypto';
+import { createWriteStream, mkdirSync } from 'node:fs';
+import { open, unlink } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import { join } from 'node:path';
 import sharp from 'sharp';
 import { withUser } from './db.ts';
 import { registerSite } from './site/site.ts';
+import { findChats, sendTelegram, startSecurityAlerts, tgStatus } from './security.ts';
 
 // Права доступа здесь не дублируются: их проверяет база (RLS и функции в db/init).
 // Бэкенд только узнаёт, кто вошёл, и передаёт это базе через app.user_id.
@@ -20,7 +22,10 @@ if (!SESSION_SECRET || SESSION_SECRET.length < 32) {
 }
 const SESSION_DAYS = 14;
 
-const app = Fastify({ logger: true });
+// За nginx/Cloudflare настоящий адрес посетителя — в X-Forwarded-For. TRUST_PROXY: «1» — доверять посреднику,
+// или список адресов посредников. Без этого журнал и блокировка подбора паролей видели бы один адрес у всех.
+const TRUST_PROXY = process.env.TRUST_PROXY === '1' ? 1 : process.env.TRUST_PROXY || false;
+const app = Fastify({ logger: true, trustProxy: TRUST_PROXY });
 await app.register(cookie, { secret: SESSION_SECRET });
 // Программа для сотрудников — /crm/, публичный сайт — всё остальное (src/site)
 await app.register(staticFiles, { root: fileURLToPath(new URL('../public', import.meta.url)), prefix: '/crm/' });
@@ -58,14 +63,36 @@ app.setErrorHandler((e: any, req, reply) => {
 });
 
 // ---------- Вход ----------
-// Cookie хранит "id.срок", подписана SESSION_SECRET. Уволенный сотрудник теряет доступ сразу:
+// Cookie хранит "id.срок.момент входа", подписана SESSION_SECRET. Уволенный сотрудник теряет доступ сразу:
 // база перестаёт показывать ему данные, а /api/me отвечает 401.
-function userId(req: FastifyRequest): number {
+function session(req: FastifyRequest) {
   const raw = req.cookies.sid ? req.unsignCookie(req.cookies.sid) : null;
-  const [id, exp] = raw?.valid ? raw.value!.split('.').map(Number) : [];
-  if (!id || !(exp > Date.now())) throw httpError(401, 'Войдите в систему');
-  return id;
+  const [id, exp, since] = raw?.valid ? raw.value!.split('.').map(Number) : [];
+  // Входы до появления «момента входа» считаем начатыми за SESSION_DAYS до срока
+  return id && exp > Date.now() ? { id, since: since || exp - SESSION_DAYS * 86_400_000 } : null;
 }
+function userId(req: FastifyRequest): number {
+  const s = session(req);
+  if (!s) throw httpError(401, 'Войдите в систему');
+  return s.id;
+}
+const startSession = (reply: FastifyReply, id: number, since: number) =>
+  reply.setCookie('sid', `${id}.${Date.now() + SESSION_DAYS * 86_400_000}.${since}`, {
+    signed: true, httpOnly: true, sameSite: 'strict', secure: 'auto', path: '/', maxAge: SESSION_DAYS * 86_400,
+  });
+
+// После смены или сброса пароля прежние входы сотрудника недействительны. Заявки и отзывы с сайта — без входа.
+app.addHook('preHandler', async (req, reply) => {
+  if (!req.url.startsWith('/api/') || req.url.startsWith('/api/login') || req.url.startsWith('/api/logout')) return;
+  if (req.method === 'POST' && /^\/api\/(leads|reviews)\/?(\?|$)/.test(req.url)) return;
+  const s = session(req);
+  if (!s) return; // без входа — ответит сам маршрут (401)
+  const [{ ok }] = await withUser(null, async (c) => (await c.query('SELECT session_ok($1, $2) AS ok', [s.id, s.since])).rows);
+  if (!ok) {
+    reply.clearCookie('sid', { path: '/' });
+    return reply.code(401).send({ error: 'Пароль изменён или доступ отключён — войдите заново' });
+  }
+});
 
 // Запрос от имени вошедшего сотрудника
 const q = (req: FastifyRequest, sql: string, params: unknown[] = []) =>
@@ -78,6 +105,11 @@ const str = { type: 'string' } as const;
 const nstrS = { type: ['string', 'null'] } as const;
 const int = { type: 'integer' } as const;
 
+// Вход, выход и неудачные попытки — в журнал действий (с адресом и браузером)
+const logEvent = (id: number | null, action: string, req: FastifyRequest, extra: object = {}) =>
+  withUser(null, (c) => c.query('SELECT log_event($1, $2, $3)', [id, action,
+    JSON.stringify({ ip: req.ip, ua: String(req.headers['user-agent'] ?? '').slice(0, 200), ...extra })])).catch((e) => req.log.error(e));
+
 app.post('/api/login', {
   schema: { body: { type: 'object', required: ['login', 'password'], properties: { login: str, password: str } } },
 }, async (req, reply) => {
@@ -87,30 +119,53 @@ app.post('/api/login', {
   if (f && f.until > now && f.n >= 10) return reply.code(429).send({ error: 'Слишком много попыток. Подождите 15 минут' });
 
   const [{ id }] = await withUser(null, async (c) => (await c.query('SELECT check_login($1, $2) AS id', [login, password])).rows);
+  await logEvent(id, id ? 'LOGIN' : 'LOGIN_FAILED', req, id ? {} : { login: String(login).slice(0, 60) });
   if (!id) {
     loginFails.set(req.ip, { n: (f && f.until > now ? f.n : 0) + 1, until: now + 15 * 60_000 });
     return reply.code(401).send({ error: 'Неверный логин или пароль' });
   }
   loginFails.delete(req.ip);
-  reply.setCookie('sid', `${id}.${now + SESSION_DAYS * 86_400_000}`, {
-    signed: true, httpOnly: true, sameSite: 'strict', secure: 'auto', path: '/', maxAge: SESSION_DAYS * 86_400,
-  });
+  startSession(reply, id, now);
   return { ok: true };
 });
 
-app.post('/api/logout', async (_req, reply) => {
+app.post('/api/logout', async (req, reply) => {
+  const s = session(req);
+  if (s) await logEvent(s.id, 'LOGOUT', req);
   reply.clearCookie('sid', { path: '/' });
   return { ok: true };
 });
 
 app.get('/api/me', async (req, reply) => {
-  const [me] = await q(req, `SELECT u.id, u.full_name, u.role, u.city_id, c.name AS city, u.orders_scope, u.stock_cities
-                             FROM current_app_user() u LEFT JOIN cities c ON c.id = u.city_id`);
+  const [me] = await q(req, `SELECT u.id, u.full_name, u.phone, u.role, u.city_id, c.name AS city, u.orders_scope, u.stock_cities,
+                                    u.perms, u.must_change_password, l.login
+                             FROM current_app_user() u LEFT JOIN cities c ON c.id = u.city_id
+                             LEFT JOIN LATERAL (SELECT login FROM user_logins WHERE user_id = u.id) l ON true`);
   if (!me?.id) {
     reply.clearCookie('sid', { path: '/' });
     throw httpError(401, 'Сотрудник отключён');
   }
   return me;
+});
+
+// ---------- Мой профиль ----------
+app.post('/api/me/profile', {
+  schema: { body: { type: 'object', required: ['full_name'], properties: { full_name: str, phone: nstrS } } },
+}, async (req) => {
+  const b = req.body as any;
+  await q(req, 'SELECT update_my_profile($1, $2)', [b.full_name, b.phone ?? null]);
+  return { ok: true };
+});
+
+// Смена своего пароля: текущий вход продолжается с новым «моментом входа», остальные входы этого сотрудника закрываются
+app.post('/api/me/password', {
+  schema: { body: { type: 'object', required: ['old_password', 'new_password'], properties: { old_password: str, new_password: str } } },
+}, async (req, reply) => {
+  const b = req.body as any;
+  const id = userId(req);
+  const [{ at }] = await q(req, 'SELECT change_my_password($1, $2) AS at', [b.old_password, b.new_password]);
+  startSession(reply, id, Number(at));
+  return { ok: true };
 });
 
 // ---------- Справочники ----------
@@ -542,27 +597,8 @@ app.post('/api/images/:id/main', async (req) => {
   return { ok: true };
 });
 
-// ---------- Склад: поступление, списание, перемещение, инвентаризация (только руководитель — проверяет база) ----------
+// ---------- Склад: списание, перемещение, инвентаризация (право «Склад» — проверяет база). Приход — в «Закупках» ----------
 const posInt = { type: 'integer', minimum: 1 } as const;
-
-app.post('/api/stock/receipt', {
-  schema: {
-    body: {
-      type: 'object', required: ['city_id', 'items'],
-      properties: {
-        city_id: int, comment: str,
-        items: { type: 'array', minItems: 1, items: { type: 'object', required: ['variant_id', 'qty'], properties: { variant_id: int, qty: posInt } } },
-      },
-    },
-  },
-}, async (req) => {
-  const b = req.body as any;
-  await withUser(userId(req), async (c) => {
-    for (const it of b.items) await c.query('SELECT add_receipt($1, $2, $3, $4)', [b.city_id, it.variant_id, it.qty, b.comment || null]);
-  });
-  return { ok: true };
-});
-
 // Списание, перемещение и инвентаризация — сразу по нескольким товарам, одной транзакцией:
 // если хоть одна строка не проходит (например, не хватает остатка), не проводится ничего
 const itemsOf = (qtyName: string, qtySchema: object) => ({
@@ -626,7 +662,7 @@ app.get('/api/movements', {
   const { from, to, city_id } = req.query as any;
   return q(req, `
     SELECT m.id, m.moved_at, m.type, m.qty, m.comment, c.name AS city, p.name AS product, v.name AS variant, v.sku,
-           u.full_name AS user_name
+           u.full_name AS user_name, m.purchase_id
     FROM stock_movements m
     JOIN cities c ON c.id = m.city_id
     JOIN product_variants v ON v.id = m.variant_id
@@ -639,16 +675,18 @@ app.get('/api/movements', {
 // ---------- Сотрудники (только руководитель: база не даст менеджеру ничего изменить) ----------
 app.get('/api/users', async (req) =>
   q(req, `SELECT u.id, u.full_name, u.phone, u.role, u.city_id, c.name AS city, u.active, l.login,
-                 u.orders_scope, u.stock_cities
+                 u.orders_scope, u.stock_cities, u.perms, u.must_change_password
           FROM users u LEFT JOIN cities c ON c.id = u.city_id LEFT JOIN user_logins l ON l.user_id = u.id
           WHERE is_owner() OR u.id = current_app_user_id()
           ORDER BY u.active DESC, u.full_name`));
 
 const loginBody = { login: str, password: str };
 // stock_cities — города, чьи остатки менеджер видит кроме своего (свой виден всегда)
+const PERMS = ['products', 'stock', 'discounts', 'reviews', 'site', 'branches', 'refs'];
 const scopeBody = {
   orders_scope: { enum: ['own', 'city', 'all'] },
   stock_cities: { type: 'array', items: int, uniqueItems: true },
+  perms: { type: 'array', items: { enum: PERMS }, uniqueItems: true },
 };
 
 // Уровни доступа менеджера (менять может только руководитель — проверяет база)
@@ -656,8 +694,8 @@ app.post('/api/users/:id/access', {
   schema: { body: { type: 'object', required: ['orders_scope', 'stock_cities'], properties: scopeBody } },
 }, async (req) => {
   const b = req.body as any;
-  const rows = await q(req, 'UPDATE users SET orders_scope = $2, stock_cities = $3 WHERE id = $1 RETURNING id',
-    [(req.params as any).id, b.orders_scope, b.stock_cities]);
+  const rows = await q(req, 'UPDATE users SET orders_scope = $2, stock_cities = $3, perms = coalesce($4::text[], perms) WHERE id = $1 RETURNING id',
+    [(req.params as any).id, b.orders_scope, b.stock_cities, b.perms ?? null]);
   if (!rows.length) throw httpError(403, 'Действие доступно только руководителю');
   return { ok: true };
 });
@@ -673,10 +711,10 @@ app.post('/api/users', {
   const b = req.body as any;
   return withUser(userId(req), async (c) => {
     const { rows: [u] } = await c.query(
-      `INSERT INTO users (full_name, phone, role, city_id, orders_scope, stock_cities)
-       VALUES ($1, $2, $3, $4, coalesce($5, 'own'), coalesce($6::int[], '{}')) RETURNING id`,
+      `INSERT INTO users (full_name, phone, role, city_id, orders_scope, stock_cities, perms)
+       VALUES ($1, $2, $3, $4, coalesce($5, 'own'), coalesce($6::int[], '{}'), coalesce($7::text[], '{}')) RETURNING id`,
       [b.full_name.trim(), b.phone || null, b.role, b.role === 'manager' ? b.city_id ?? null : null,
-        b.orders_scope ?? null, b.stock_cities ?? null]);
+        b.orders_scope ?? null, b.stock_cities ?? null, b.role === 'manager' ? b.perms ?? null : null]);
     await c.query('SELECT set_login($1, $2, $3)', [u.id, b.login, b.password]);
     return u;
   });
@@ -690,12 +728,237 @@ app.post('/api/users/:id/login', {
   return { ok: true };
 });
 
+// Сброс пароля: сервер придумывает временный пароль, руководитель передаёт его сотруднику.
+// При входе с ним сотрудник обязан задать свой; прежние входы сотрудника закрываются.
+const TEMP_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789'; // без похожих l/1, o/0
+app.post('/api/users/:id/reset-password', async (req) => {
+  const password = Array.from({ length: 10 }, () => TEMP_ALPHABET[randomInt(TEMP_ALPHABET.length)]).join('');
+  await q(req, 'SELECT reset_password($1, $2)', [(req.params as any).id, password]);
+  return { password };
+});
+
 app.post('/api/users/:id/active', {
   schema: { body: { type: 'object', required: ['active'], properties: { active: { type: 'boolean' } } } },
 }, async (req) => {
   const rows = await q(req, 'UPDATE users SET active = $2 WHERE id = $1 RETURNING id', [(req.params as any).id, (req.body as any).active]);
   if (!rows.length) throw httpError(403, 'Действие доступно только руководителю');
   return { ok: true };
+});
+
+// ---------- Закупки (право «Закупки» — проверяет база) ----------
+const dateS = { type: ['string', 'null'], format: 'date' } as const;
+const purchaseBody = {
+  type: 'object', required: ['supplier_id', 'items'],
+  properties: {
+    supplier_id: int, doc_number: nstrS, doc_date: dateS, expected_date: dateS, comment: nstrS,
+    status: { enum: ['draft', 'ordered'] },
+    items: {
+      type: 'array', maxItems: 2000,
+      items: { type: 'object', required: ['variant_id', 'city_id', 'qty', 'cost'],
+        properties: { variant_id: int, city_id: int, qty: { type: 'integer', minimum: 1 }, cost: { type: 'number', minimum: 0 } } },
+    },
+  },
+} as const;
+
+app.get('/api/purchases', {
+  schema: { querystring: { type: 'object', properties: { status: { enum: ['draft', 'ordered', 'received', 'cancelled'] }, supplier_id: int, from: dateS, to: dateS } } },
+}, async (req) => {
+  const { status, supplier_id, from, to } = req.query as any;
+  return q(req, `SELECT * FROM v_purchases
+                 WHERE ($1::text IS NULL OR status = $1) AND ($2::int IS NULL OR supplier_id = $2)
+                   AND ($3::date IS NULL OR doc_date >= $3) AND ($4::date IS NULL OR doc_date <= $4)
+                 ORDER BY (status IN ('draft', 'ordered')) DESC, doc_date DESC, id DESC LIMIT 500`,
+  [status ?? null, supplier_id ?? null, from ?? null, to ?? null]);
+});
+
+// Последняя цена закупа по каждому товару — подставляется в новую накладную.
+// Из проведённых приходов; руководителю ещё и из цен закупа, заданных вручную (их видит только он).
+app.get('/api/purchases/last-costs', async (req) => q(req, `
+  SELECT DISTINCT ON (variant_id) variant_id, cost FROM (
+    SELECT i.variant_id, i.cost, p.doc_date AS d, 1 AS pri FROM purchase_items i JOIN purchases p ON p.id = i.purchase_id WHERE p.status = 'received'
+    UNION ALL
+    SELECT variant_id, cost, valid_from, 0 FROM product_costs) x
+  ORDER BY variant_id, d DESC, pri DESC`));
+
+app.get('/api/purchases/:id', async (req) => {
+  const id = (req.params as any).id;
+  return withUser(userId(req), async (c) => {
+    const { rows: [head] } = await c.query('SELECT * FROM v_purchases WHERE id = $1', [id]);
+    if (!head) throw httpError(404, 'Приход не найден или нет права «Закупки»');
+    const { rows: items } = await c.query(`
+      SELECT i.variant_id, i.city_id, i.qty, i.cost, i.prev_cost, c.name AS city, p.name AS product, v.name AS variant, v.sku
+      FROM purchase_items i JOIN product_variants v ON v.id = i.variant_id JOIN products p ON p.id = v.product_id
+      JOIN cities c ON c.id = i.city_id
+      WHERE i.purchase_id = $1 ORDER BY p.name, v.sort_order, v.id, c.name`, [id]);
+    const { rows: payments } = await c.query('SELECT id, paid_on, amount, comment FROM supplier_payments WHERE purchase_id = $1 ORDER BY paid_on', [id]);
+    return { ...head, items, payments };
+  });
+});
+
+app.post('/api/purchases', { schema: { body: purchaseBody } }, async (req) => {
+  const [{ id }] = await q(req, 'SELECT purchase_save(NULL, $1) AS id', [JSON.stringify(req.body)]);
+  return { id };
+});
+app.post('/api/purchases/:id', { schema: { body: purchaseBody } }, async (req) => {
+  await q(req, 'SELECT purchase_save($1, $2)', [(req.params as any).id, JSON.stringify(req.body)]);
+  return { ok: true };
+});
+app.post('/api/purchases/:id/receive', async (req) => {
+  await q(req, 'SELECT purchase_receive($1)', [(req.params as any).id]);
+  return { ok: true };
+});
+app.post('/api/purchases/:id/cancel', {
+  schema: { body: { type: 'object', required: ['reason'], properties: { reason: str } } },
+}, async (req) => {
+  await q(req, 'SELECT purchase_cancel($1, $2)', [(req.params as any).id, (req.body as any).reason]);
+  return { ok: true };
+});
+
+// Что заказано и едет — без цен, для всех сотрудников (колонка «В пути» на складе)
+app.get('/api/in-transit', async (req) => q(req, 'SELECT * FROM v_in_transit'));
+
+const supplierBody = { name: str, phone: nstrS, contact: nstrS, comment: nstrS, active: { type: 'boolean' } };
+app.get('/api/suppliers', async (req) => q(req, 'SELECT * FROM v_supplier_balance ORDER BY active DESC, name'));
+app.post('/api/suppliers', { schema: { body: { type: 'object', required: ['name'], properties: supplierBody } } }, async (req) => {
+  const b = req.body as any;
+  const [row] = await q(req, 'INSERT INTO suppliers (name, phone, contact, comment) VALUES ($1, $2, $3, $4) RETURNING id',
+    [b.name.trim(), b.phone || null, b.contact || null, b.comment || null]);
+  return row;
+});
+app.post('/api/suppliers/:id', { schema: { body: { type: 'object', properties: supplierBody } } }, async (req) => {
+  const b = req.body as any;
+  const cols = Object.keys(supplierBody).filter((k) => k in b);
+  if (!cols.length) return { ok: true };
+  const rows = await q(req, `UPDATE suppliers SET ${cols.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1 RETURNING id`,
+    [(req.params as any).id, ...cols.map((k) => (typeof b[k] === 'string' ? b[k].trim() || null : b[k]))]);
+  if (!rows.length) throw httpError(403, 'Поставщик не найден или нет права «Закупки»');
+  return { ok: true };
+});
+
+app.get('/api/supplier-payments', {
+  schema: { querystring: { type: 'object', properties: { supplier_id: int } } },
+}, async (req) => q(req, `
+  SELECT sp.id, sp.supplier_id, s.name AS supplier, sp.paid_on, sp.amount, sp.purchase_id, p.doc_number, sp.comment,
+         u.full_name AS created_by_name, sp.created_at
+  FROM supplier_payments sp JOIN suppliers s ON s.id = sp.supplier_id
+  LEFT JOIN purchases p ON p.id = sp.purchase_id LEFT JOIN users u ON u.id = sp.created_by
+  WHERE $1::int IS NULL OR sp.supplier_id = $1
+  ORDER BY sp.paid_on DESC, sp.id DESC LIMIT 500`, [(req.query as any).supplier_id ?? null]));
+app.post('/api/supplier-payments', {
+  schema: { body: { type: 'object', required: ['supplier_id', 'amount'],
+    properties: { supplier_id: int, amount: { type: 'number', exclusiveMinimum: 0 }, paid_on: dateS, purchase_id: { type: ['integer', 'null'] }, comment: nstrS } } },
+}, async (req) => {
+  const b = req.body as any;
+  if (b.purchase_id) {
+    const [p] = await q(req, 'SELECT supplier_id FROM purchases WHERE id = $1', [b.purchase_id]);
+    if (!p || p.supplier_id !== b.supplier_id) throw httpError(400, 'Приход относится к другому поставщику');
+  }
+  const [row] = await q(req, `INSERT INTO supplier_payments (supplier_id, amount, paid_on, purchase_id, comment)
+                              VALUES ($1, $2, coalesce($3::date, current_date), $4, $5) RETURNING id`,
+  [b.supplier_id, b.amount, b.paid_on ?? null, b.purchase_id ?? null, b.comment || null]);
+  return row;
+});
+app.post('/api/supplier-payments/:id/delete', async (req) => {
+  const rows = await q(req, 'DELETE FROM supplier_payments WHERE id = $1 RETURNING id', [(req.params as any).id]);
+  if (!rows.length) throw httpError(403, 'Оплата не найдена или нет права «Закупки»');
+  return { ok: true };
+});
+
+// ---------- Безопасность: Telegram, обзор входов (только руководитель) ----------
+async function ownerOnly(req: FastifyRequest) {
+  const [{ ok }] = await q(req, 'SELECT is_owner() AS ok');
+  if (!ok) throw httpError(403, 'Раздел «Безопасность» доступен только руководителю');
+}
+const maskToken = (t: string | null) => (t ? `${t.split(':')[0]}:••••${t.slice(-4)}` : null);
+
+app.get('/api/security/settings', async (req) => {
+  await ownerOnly(req);
+  const [s] = await q(req, 'SELECT tg_token, tg_chat_id, alerts, updated_at FROM security_settings');
+  return { tg_token: maskToken(s.tg_token), tg_chat_id: s.tg_chat_id, alerts: s.alerts, updated_at: s.updated_at, status: tgStatus };
+});
+
+// tg_token: строка — заменить, null — убрать, нет поля — не трогать
+app.post('/api/security/settings', {
+  schema: { body: { type: 'object', properties: {
+    tg_token: { type: ['string', 'null'], maxLength: 100 }, tg_chat_id: { type: ['string', 'null'], maxLength: 40 },
+    alerts: { type: 'object', additionalProperties: false, properties: { bruteforce: { type: 'boolean' }, new_ip: { type: 'boolean' }, accounts: { type: 'boolean' } } },
+  } } },
+}, async (req) => {
+  await ownerOnly(req);
+  const b = req.body as any;
+  const sets: string[] = [];
+  const vals: unknown[] = [];
+  const set = (col: string, v: unknown) => { vals.push(v); sets.push(`${col} = $${vals.length}`); };
+  if ('tg_token' in b) set('tg_token', b.tg_token?.trim() || null);
+  if ('tg_chat_id' in b) set('tg_chat_id', b.tg_chat_id?.trim() || null);
+  if (b.alerts) set('alerts', JSON.stringify(b.alerts));
+  if (!sets.length) return { ok: true };
+  await q(req, `UPDATE security_settings SET ${sets.join(', ')}`, vals).catch((e) => {
+    if (e.code === '23514') throw httpError(400, /tg_token/.test(e.message) ? 'Токен бота выглядит не так: 123456789:AA… (его выдаёт @BotFather)' : 'ID чата — число (у групп с минусом) или @имя_канала');
+    throw e;
+  });
+  return { ok: true };
+});
+
+// Найти чаты, которые писали боту: токен из формы или уже сохранённый
+app.post('/api/security/telegram/chats', {
+  schema: { body: { type: 'object', properties: { tg_token: { type: ['string', 'null'], maxLength: 100 } } } },
+}, async (req) => {
+  await ownerOnly(req);
+  let token = (req.body as any)?.tg_token?.trim();
+  if (!token) [{ tg_token: token }] = await q(req, 'SELECT tg_token FROM security_settings');
+  if (!token) throw httpError(400, 'Сначала вставьте токен бота');
+  return findChats(token);
+});
+
+app.post('/api/security/telegram/test', async (req) => {
+  await ownerOnly(req);
+  const [s] = await q(req, 'SELECT tg_token, tg_chat_id FROM security_settings');
+  if (!s.tg_token || !s.tg_chat_id) throw httpError(400, 'Сначала сохраните токен бота и ID чата');
+  const st = await sendTelegram(s.tg_token, s.tg_chat_id, `✅ <b>Оповещения подключены</b>
+Сюда будут приходить сообщения о попытках подбора пароля, входах с новых адресов и изменениях доступов сотрудников.`);
+  if (!st.ok) throw httpError(400, `Telegram не принял сообщение: ${st.error}. Проверьте, что вы написали боту (или добавили его в группу) и ID чата верный.`);
+  return { ok: true };
+});
+
+// Обзор: неудачные входы по адресам за неделю, последние входы, заблокированные сейчас адреса
+app.get('/api/security/overview', async (req) => {
+  await ownerOnly(req);
+  const failed = await q(req, `
+    SELECT new_data->>'ip' AS ip, count(*)::int AS n, max(at) AS last_at,
+           array_agg(DISTINCT new_data->>'login') FILTER (WHERE new_data->>'login' IS NOT NULL) AS logins
+    FROM audit_log WHERE table_name = 'session' AND action = 'LOGIN_FAILED' AND at > now() - interval '7 days'
+    GROUP BY 1 ORDER BY 2 DESC, 3 DESC LIMIT 50`);
+  const logins = await q(req, `
+    SELECT a.at, u.full_name, u.role, a.new_data->>'ip' AS ip, a.new_data->>'ua' AS ua
+    FROM audit_log a LEFT JOIN users u ON u.id = a.app_user_id
+    WHERE a.table_name = 'session' AND a.action = 'LOGIN' ORDER BY a.id DESC LIMIT 30`);
+  const now = Date.now();
+  const blocked = [...loginFails].filter(([, f]) => f.n >= 10 && f.until > now).map(([ip, f]) => ({ ip, until: new Date(f.until).toISOString(), n: f.n }));
+  return { failed, logins, blocked };
+});
+
+app.post('/api/security/unblock', {
+  schema: { body: { type: 'object', required: ['ip'], properties: { ip: { type: 'string', maxLength: 60 } } } },
+}, async (req) => {
+  await ownerOnly(req);
+  loginFails.delete((req.body as any).ip);
+  return { ok: true };
+});
+
+// ---------- Журнал действий (только руководитель — проверяет база) ----------
+app.get('/api/audit', {
+  schema: { querystring: { type: 'object', required: ['from', 'to'], properties: {
+    from: { type: 'string', format: 'date' }, to: { type: 'string', format: 'date' }, user_id: int, table: { type: 'string', maxLength: 40 },
+    row_id: { type: 'string', maxLength: 40 } } } },
+}, async (req) => {
+  const { from, to, user_id, table, row_id } = req.query as any;
+  return q(req, `
+    SELECT a.id, a.at, a.app_user_id, u.full_name AS user_name, a.table_name, a.row_id, a.action, a.old_data, a.new_data
+    FROM audit_log a LEFT JOIN users u ON u.id = a.app_user_id
+    WHERE a.at >= $1::date AND a.at < $2::date + 1
+      AND ($3::int IS NULL OR a.app_user_id = $3) AND ($4::text IS NULL OR a.table_name = $4) AND ($5::text IS NULL OR a.row_id = $5)
+    ORDER BY a.id DESC LIMIT 1000`, [from, to, user_id ?? null, table ?? null, row_id ?? null]);
 });
 
 // ---------- Заявки с сайта ----------
@@ -772,6 +1035,11 @@ const SITE_INFO: Record<string, { cols: string[]; extra?: string; order: string;
     cols: ['page_id', 'question', 'answer', 'question_kk', 'answer_kk', 'published', 'sort_order'],
     order: 'page_id NULLS FIRST, sort_order, id', required: ['question', 'answer'], del: true,
   },
+  // Файл слайда загружается отдельно: POST /api/slides/:id/media
+  slides: {
+    cols: ['title', 'title_kk', 'text', 'text_kk', 'button_text', 'button_text_kk', 'link', 'published', 'sort_order'],
+    extra: 'media_url, media_type', order: 'sort_order, id', required: ['title'], del: true,
+  },
 };
 const siteInfo = (req: FastifyRequest) => {
   const kind = (req.params as any).kind;
@@ -808,14 +1076,66 @@ app.post('/api/site-info/:kind/:id', async (req) => {
   if (!cols.length) return { ok: true };
   const rows = await q(req, `UPDATE ${kind} SET ${cols.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1 RETURNING id`,
     [(req.params as any).id, ...siteValues(body, cols)]);
-  if (!rows.length) throw httpError(403, 'Действие доступно только руководителю');
+  if (!rows.length) throw httpError(403, 'Нет прав на это действие');
   return { ok: true };
 });
 app.post('/api/site-info/:kind/:id/delete', async (req) => {
   const [kind, t] = siteInfo(req);
   if (!t.del) throw httpError(404, 'Здесь нельзя удалять');
-  const rows = await q(req, `DELETE FROM ${kind} WHERE id = $1 RETURNING id`, [(req.params as any).id]);
-  if (!rows.length) throw httpError(403, 'Действие доступно только руководителю');
+  const rows = await q(req, `DELETE FROM ${kind} WHERE id = $1 RETURNING id${kind === 'slides' ? ', media_url' : ''}`, [(req.params as any).id]);
+  if (!rows.length) throw httpError(403, 'Нет прав на это действие');
+  await removeMedia(rows[0].media_url);
+  return { ok: true };
+});
+
+// ---------- Фото или видео слайда (право «Сайт» — проверяет база) ----------
+// Фото → WebP до 2400 px. Видео — MP4/WebM до 50 МБ: проверяем начало файла, а не только то, что прислал браузер.
+const VIDEO_MAX = 50 * 1024 * 1024;
+const isVideoHead = (b: Buffer) => b.subarray(4, 8).toString('latin1') === 'ftyp' // MP4
+  || b.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])); // WebM
+async function removeMedia(url: string | null | undefined) {
+  if (url?.startsWith('/media/')) await unlink(join(MEDIA_DIR, url.slice('/media/'.length).replace(/[\\/]/g, ''))).catch(() => {});
+}
+app.post('/api/slides/:id/media', async (req) => {
+  userId(req);
+  const file = await req.file({ limits: { fileSize: VIDEO_MAX, files: 1 } });
+  if (!file) throw httpError(400, 'Выберите файл');
+  const video = { 'video/mp4': 'mp4', 'video/webm': 'webm' }[file.mimetype];
+  if (!video && !IMAGE_TYPES.has(file.mimetype)) { file.file.resume(); throw httpError(400, 'Можно загрузить фото (JPG, PNG, WebP) или видео (MP4, WebM)'); }
+  const name = `${randomUUID()}.${video ?? 'webp'}`;
+  const path = join(MEDIA_DIR, name);
+  try {
+    if (video) {
+      const tooBig = () => httpError(400, 'Видео больше 50 МБ — сожмите его или укоротите');
+      await pipeline(file.file, createWriteStream(path)).catch((e) => { throw e.code === 'FST_REQ_FILE_TOO_LARGE' ? tooBig() : e; });
+      if (file.file.truncated) throw tooBig();
+      const fh = await open(path);
+      const head = Buffer.alloc(12);
+      await fh.read(head, 0, 12, 0).finally(() => fh.close());
+      if (!isVideoHead(head)) throw httpError(400, 'Файл повреждён или это не видео MP4/WebM');
+    } else {
+      const buf = await file.toBuffer().catch((e) => { throw e.code === 'FST_REQ_FILE_TOO_LARGE' ? httpError(400, 'Файл больше 50 МБ') : e; });
+      if (buf.length > 10 * 1024 * 1024) throw httpError(400, 'Фото больше 10 МБ');
+      await sharp(buf).rotate().resize({ width: 2400, height: 1600, fit: 'inside', withoutEnlargement: true }).webp({ quality: 80 })
+        .toFile(path).catch(() => { throw httpError(400, 'Файл повреждён или это не изображение'); });
+    }
+    const [old] = await q(req, 'SELECT media_url FROM slides WHERE id = $1', [(req.params as any).id]);
+    const rows = await q(req, 'UPDATE slides SET media_url = $2, media_type = $3 WHERE id = $1 RETURNING id',
+      [(req.params as any).id, '/media/' + name, video ? 'video' : 'image']);
+    if (!rows.length) throw httpError(403, 'Слайд не найден или нет права «Сайт»');
+    await removeMedia(old?.media_url);
+    return { media_url: '/media/' + name, media_type: video ? 'video' : 'image' };
+  } catch (e) {
+    await unlink(path).catch(() => {});
+    throw e;
+  }
+});
+
+app.post('/api/slides/:id/media/delete', async (req) => {
+  const [old] = await q(req, 'SELECT media_url FROM slides WHERE id = $1', [(req.params as any).id]);
+  const rows = await q(req, 'UPDATE slides SET media_url = NULL, media_type = NULL WHERE id = $1 RETURNING id', [(req.params as any).id]);
+  if (!rows.length) throw httpError(403, 'Слайд не найден или нет права «Сайт»');
+  await removeMedia(old?.media_url);
   return { ok: true };
 });
 
@@ -823,6 +1143,9 @@ app.post('/api/site-info/:kind/:id/delete', async (req) => {
 app.get('/health', async () => withUser(null, async (c) => (await c.query('SELECT 1 AS ok')).rows[0]));
 
 app.get('/api/catalog', async () => withUser(null, async (c) => (await c.query('SELECT * FROM v_catalog')).rows));
+
+// Оповещения о безопасности: сигнал из базы → сообщение в Telegram
+await startSecurityAlerts(app.log);
 
 // Первый вход руководителя из .env (только если у руководителя ещё нет логина)
 const { OWNER_LOGIN, OWNER_PASSWORD } = process.env;
