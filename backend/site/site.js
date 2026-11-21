@@ -32,9 +32,10 @@
     const v = vars.find((x) => String(x.id) === r.value);
     $('#price').textContent = v.price;
     $('#sku').textContent = v.sku;
-    $('#stock').textContent = v.cities.length
-      ? `✓ ${kk ? 'Салондарда бар' : 'В наличии в салонах'}: ${v.cities.join(', ')}`
-      : (kk ? 'Қазір тапсырыспен: өтінім қалдырыңыз, менеджер мерзімін айтады.' : 'Сейчас под заказ: оставьте заявку, менеджер назовёт срок.');
+    $('#stock').textContent = v.stock; // наличие или предзаказ — текст готовит сервер
+    $('#stock').classList.toggle('pre', v.pre);
+    const btn = $('#lead-btn');
+    if (btn) btn.textContent = v.pre ? btn.dataset.pre : btn.dataset.std;
     const sku = $('#lead input[name=sku]');
     if (sku) sku.value = v.sku;
     if (v.img && mainImg) mainImg.src = v.img;
@@ -43,6 +44,31 @@
     if (mainImg) mainImg.src = b.dataset.img;
     document.querySelectorAll('.thumbs button').forEach((x) => x.classList.toggle('on', x === b));
   }));
+
+  // Отзыв без перезагрузки страницы: публикуется после проверки руководителем
+  const rf = $('#review-form');
+  if (rf) {
+    const rmsg = $('.form-msg', rf);
+    const say = (text, ok) => { rmsg.textContent = text; rmsg.className = 'form-msg ' + (ok ? 'ok' : 'err'); };
+    rf.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(rf));
+      if (!d.name.trim()) return say(kk ? 'Атыңызды жазыңыз' : 'Укажите имя');
+      if (d.body.trim().length < 3) return say(kk ? 'Пікір мәтінін жазыңыз' : 'Напишите текст отзыва');
+      const btn = $('button[type=submit]', rf);
+      btn.disabled = true;
+      try {
+        const res = await fetch(rf.action, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) });
+        const out = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(out.error || (kk ? 'Жіберу мүмкін болмады' : 'Не удалось отправить'));
+        rf.classList.add('sent');
+        say(kk ? 'Рақмет! Пікір тексерілгеннен кейін сайтта шығады.' : 'Спасибо! Отзыв появится на сайте после проверки.', true);
+      } catch (x) {
+        say(x.message);
+        btn.disabled = false;
+      }
+    });
+  }
 
   // Заявка без перезагрузки страницы
   const form = $('#lead');

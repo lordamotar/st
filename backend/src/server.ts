@@ -371,6 +371,9 @@ const PRODUCT_PROPS = {
   // Казахская версия сайта; пусто — сайт покажет русский текст
   name_kk: nstr, short_description_kk: nstr, description_kk: nstr, attributes_kk: { type: 'object', additionalProperties: str },
   seo_title_kk: nstr, seo_description_kk: nstr,
+  // Предзаказ: off / always (всегда) / no_stock (когда цвета нет ни в одном салоне)
+  preorder: { enum: ['off', 'always', 'no_stock'] }, preorder_date: { type: ['string', 'null'], format: 'date' },
+  preorder_note: nstr, preorder_note_kk: nstr,
 };
 const VARIANT_PROPS = {
   sku: str, name: str, name_kk: nstr, color_hex: nstr, retail_price: { type: ['number', 'null'], minimum: 1 }, active: bool, sort_order: int,
@@ -390,7 +393,7 @@ async function setCost(c: import('pg').PoolClient, variantId: number, cost: unkn
 }
 
 app.get('/api/products', async (req) => q(req, `
-  SELECT p.id, p.name, p.slug, p.category_id, c.name AS category, p.retail_price, p.published, p.active,
+  SELECT p.id, p.name, p.slug, p.category_id, c.name AS category, p.retail_price, p.published, p.active, p.preorder,
          (SELECT count(*) FROM product_variants v WHERE v.product_id = p.id AND v.active)::int AS variants,
          (SELECT i.url FROM product_images i WHERE i.product_id = p.id ORDER BY i.sort_order, i.id LIMIT 1) AS image,
          (SELECT coalesce(sum(m.qty), 0) FROM stock_movements m JOIN product_variants v ON v.id = m.variant_id
@@ -560,36 +563,55 @@ app.post('/api/stock/receipt', {
   return { ok: true };
 });
 
+// Списание, перемещение и инвентаризация — сразу по нескольким товарам, одной транзакцией:
+// если хоть одна строка не проходит (например, не хватает остатка), не проводится ничего
+const itemsOf = (qtyName: string, qtySchema: object) => ({
+  type: 'array', minItems: 1, maxItems: 500,
+  items: { type: 'object', required: ['variant_id', qtyName], properties: { variant_id: int, [qtyName]: qtySchema } },
+});
+
 app.post('/api/stock/writeoff', {
-  schema: { body: { type: 'object', required: ['city_id', 'variant_id', 'qty', 'reason'], properties: { city_id: int, variant_id: int, qty: posInt, reason: str } } },
+  schema: { body: { type: 'object', required: ['city_id', 'items', 'reason'], properties: { city_id: int, items: itemsOf('qty', posInt), reason: str } } },
 }, async (req) => {
   const b = req.body as any;
-  await q(req, 'SELECT write_off($1, $2, $3, $4)', [b.city_id, b.variant_id, b.qty, b.reason]);
+  await withUser(userId(req), async (c) => {
+    for (const it of b.items) await c.query('SELECT write_off($1, $2, $3, $4)', [b.city_id, it.variant_id, it.qty, b.reason]);
+  });
   return { ok: true };
 });
 
 app.post('/api/stock/transfer', {
   schema: {
     body: {
-      type: 'object', required: ['from_city_id', 'to_city_id', 'variant_id', 'qty'],
-      properties: { from_city_id: int, to_city_id: int, variant_id: int, qty: posInt, comment: str },
+      type: 'object', required: ['from_city_id', 'to_city_id', 'items'],
+      properties: { from_city_id: int, to_city_id: int, items: itemsOf('qty', posInt), comment: str },
     },
   },
 }, async (req) => {
   const b = req.body as any;
-  await q(req, 'SELECT transfer_stock($1, $2, $3, $4, $5)', [b.from_city_id, b.to_city_id, b.variant_id, b.qty, b.comment || null]);
+  await withUser(userId(req), async (c) => {
+    for (const it of b.items) {
+      await c.query('SELECT transfer_stock($1, $2, $3, $4, $5)', [b.from_city_id, b.to_city_id, it.variant_id, it.qty, b.comment || null]);
+    }
+  });
   return { ok: true };
 });
 
 app.post('/api/stock/count', {
   schema: {
-    body: { type: 'object', required: ['city_id', 'variant_id', 'actual'], properties: { city_id: int, variant_id: int, actual: { type: 'integer', minimum: 0 }, comment: str } },
+    body: { type: 'object', required: ['city_id', 'items'], properties: { city_id: int, items: itemsOf('actual', { type: 'integer', minimum: 0 }), comment: str } },
   },
 }, async (req) => {
   const b = req.body as any;
-  const [r] = await q(req, "SELECT set_stock_after_count($1, $2, $3, coalesce($4, 'Инвентаризация')) AS diff",
-    [b.city_id, b.variant_id, b.actual, b.comment || null]);
-  return r;
+  const diffs: number[] = [];
+  await withUser(userId(req), async (c) => {
+    for (const it of b.items) {
+      const { rows } = await c.query("SELECT set_stock_after_count($1, $2, $3, coalesce($4, 'Инвентаризация')) AS diff",
+        [b.city_id, it.variant_id, it.actual, b.comment || null]);
+      diffs.push(Number(rows[0].diff));
+    }
+  });
+  return { changed: diffs.filter(Boolean).length, diff: diffs.reduce((a, x) => a + x, 0) };
 });
 
 // Журнал движений склада: видят все сотрудники
@@ -681,7 +703,7 @@ app.post('/api/users/:id/active', {
 app.get('/api/leads', async (req) => q(req, `
   SELECT l.id, l.created_at, l.name, l.phone, l.message, l.lang, l.page, l.utm, l.status, l.comment, l.updated_at,
          c.name AS city, l.city_id, p.name AS product, p.slug AS product_slug, v.name AS variant, v.sku, u.full_name AS manager,
-         l.variant_id, l.order_id
+         l.variant_id, l.order_id, l.preorder
   FROM leads l
   LEFT JOIN cities c ON c.id = l.city_id
   LEFT JOIN products p ON p.id = l.product_id
@@ -700,6 +722,33 @@ app.post('/api/leads/:id', {
   const rows = await q(req, 'UPDATE leads SET status = coalesce($2::lead_status, status), comment = coalesce($3, comment) WHERE id = $1 RETURNING id',
     [(req.params as any).id, b.status ?? null, b.comment ?? null]);
   if (!rows.length) throw httpError(404, 'Заявка не найдена');
+  return { ok: true };
+});
+
+// ---------- Отзывы о товарах: видят все сотрудники, публикует руководитель (проверяет база) ----------
+// POST /api/reviews (без входа) — новый отзыв с сайта, см. site.ts
+app.get('/api/reviews', async (req) => q(req, `
+  SELECT r.id, r.created_at, r.name, r.rating, r.body, r.lang, r.status, r.moderated_at,
+         p.name AS product, p.slug AS product_slug, u.full_name AS moderator
+  FROM reviews r
+  JOIN products p ON p.id = r.product_id
+  LEFT JOIN users u ON u.id = r.moderated_by
+  ORDER BY (r.status = 'new') DESC, r.created_at DESC
+  LIMIT 1000`));
+
+app.get('/api/reviews/new-count', async (req) => (await q(req, "SELECT count(*)::int AS n FROM reviews WHERE status = 'new'"))[0]);
+
+app.post('/api/reviews/:id', {
+  schema: { body: { type: 'object', required: ['status'], properties: { status: { enum: ['new', 'approved', 'rejected'] } } } },
+}, async (req) => {
+  const rows = await q(req, 'UPDATE reviews SET status = $2 WHERE id = $1 RETURNING id', [(req.params as any).id, (req.body as any).status]);
+  if (!rows.length) throw httpError(403, 'Отзыв не найден или публиковать отзывы может только руководитель');
+  return { ok: true };
+});
+
+app.post('/api/reviews/:id/delete', async (req) => {
+  const rows = await q(req, 'DELETE FROM reviews WHERE id = $1 RETURNING id', [(req.params as any).id]);
+  if (!rows.length) throw httpError(403, 'Отзыв не найден или удалять отзывы может только руководитель');
   return { ok: true };
 });
 

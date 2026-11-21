@@ -172,7 +172,8 @@ function showLogin(msg = '') {
   $('#top').hidden = true;
   $('#burger').hidden = true;
   main.innerHTML = `<form class="login" id="f">
-    <h1>🔐 Вход в систему</h1>
+    <img class="login-logo" src="/assets/logo.png?v=2" alt="Stoly Stuliya" width="120" height="120">
+    <h1>Вход в систему</h1>
     <label class="field"><span>Логин</span><input name="login" autocomplete="username" required autofocus></label>
     <label class="field"><span>Пароль</span><input name="password" type="password" autocomplete="current-password" required></label>
     <p class="error">${esc(msg)}</p>
@@ -199,27 +200,28 @@ const PAGES = {
   clients: { group: 'Продажи', icon: '👤', title: 'Клиенты', render: pageClients },
   products: { group: 'Товары', icon: '🛋', title: 'Товары', render: pageProducts },
   stock: { group: 'Товары', icon: '📦', title: 'Склад', render: pageStock },
+  reviews: { group: 'Товары', icon: '⭐', title: 'Отзывы', render: pageReviews },
   dashboard: { group: 'Отчёты', icon: '📈', title: 'Дашборд', render: pageDashboard },
   users: { group: 'Настройки', icon: '👥', title: 'Сотрудники', render: pageUsers, owner: true },
   branches: { group: 'Настройки', icon: '🏢', title: 'Филиалы', render: pageBranches, owner: true },
   refs: { group: 'Настройки', icon: '📚', title: 'Справочники', render: pageRefs, owner: true },
   site: { group: 'Настройки', icon: '🌐', title: 'Сайт', render: pageSite, owner: true },
 };
-let newLeads = 0;
+const newCount = { leads: 0, reviews: 0 }; // счётчики «новых» в меню
 let curPage = 'orders';
 
 function renderNav(key) {
   let group = '';
   $('#nav').innerHTML = Object.entries(PAGES).filter(([, p]) => !p.owner || isOwner()).map(([k, p]) => {
     const head = p.group !== group ? `<div class="side-group">${(group = p.group)}</div>` : '';
-    const cnt = k === 'leads' && newLeads ? `<span class="cnt" title="Новые заявки">${newLeads}</span>` : '';
+    const cnt = newCount[k] ? `<span class="cnt" title="Новые">${newCount[k]}</span>` : '';
     return `${head}<a href="#${k}" class="${k === key ? 'on' : ''}" title="${p.title}"><span class="ico">${p.icon}</span><span class="txt">${p.title}</span>${cnt}</a>`;
   }).join('');
 }
-// Счётчик новых заявок: при каждом переходе и раз в минуту
+// Счётчики новых заявок и отзывов: при каждом переходе и раз в минуту
 async function refreshLeadCount() {
   if (!me) return;
-  newLeads = (await api('/leads/new-count').catch(() => ({ n: newLeads }))).n;
+  for (const k of Object.keys(newCount)) newCount[k] = (await api(`/${k}/new-count`).catch(() => ({ n: newCount[k] }))).n;
   renderNav(curPage);
 }
 setInterval(refreshLeadCount, 60_000);
@@ -565,7 +567,7 @@ async function openCreate(client = null, draft = null, lead = null) {
       $('#w-mgr', m).innerHTML = '<option value="">Я (руководитель)</option>' +
         opts(dicts.users.filter((u) => u.role === 'manager' && String(u.city_id) === cityId));
     }
-    W.all ??= await api('/stock');
+    W.all ??= (await api('/stock')).filter((r) => r.product_active !== false);
     W.stock = W.all.map((r) => ({ ...r, qty: r.by_city[W.city] ?? 0, retail_price: r.price }));
     // Область клиента по умолчанию — область города продажи (если ещё не выбрана и не подставлена из базы)
     const home = dicts.settlements.find((x) => x.name === W.city);
@@ -1084,7 +1086,8 @@ async function pageProducts() {
       { t: 'Название', v: (r) => `<b>${esc(r.name)}</b><div class="muted">/${esc(r.slug)}</div>` },
       { t: 'Категория', v: (r) => esc(r.category) }, { t: 'Цена', num: true, v: (r) => money(r.retail_price) },
       { t: 'Вариантов', num: true, v: (r) => r.variants }, { t: 'Остаток', num: true, v: (r) => (r.stock > 0 ? r.stock : `<span class="zero">0</span>`) },
-      { t: 'Статус', v: (r) => (!r.active ? badgeOf('Снят с продажи', 'red') : r.published ? badgeOf('На сайте', 'green') : badgeOf('Скрыт с сайта', 'gray')) },
+      { t: 'Статус', v: (r) => (!r.active ? badgeOf('Снят с продажи', 'red') : r.published ? badgeOf('На сайте', 'green') : badgeOf('Скрыт с сайта', 'gray'))
+        + (r.active && r.preorder !== 'off' ? ' ' + badgeOf(r.preorder === 'always' ? '🕒 Предзаказ' : '🕒 Предзаказ, когда нет', 'yellow') : '') },
     ], list, (r) => `class="click" data-id="${r.id}"`);
     $$('#p-table tr[data-id]').forEach((tr) => tr.addEventListener('click', () => openProduct(Number(tr.dataset.id))));
   };
@@ -1155,6 +1158,18 @@ function productForm(p, create) {
         <label class="field"><span>SEO-описание (каз.)</span><input name="seo_description_kk" value="${esc(p.seo_description_kk)}"></label>
       </div>
     </details>
+    <details class="kk-block" ${p.preorder && p.preorder !== 'off' ? 'open' : ''}><summary>🕒 Предзаказ${p.preorder === 'always' ? ' — включён' : p.preorder === 'no_stock' ? ' — когда нет в наличии' : ''}</summary>
+      <div class="form-grid">
+        <label class="field"><span>Предзаказ на сайте</span><select name="preorder">
+          ${[['off', 'Выключен'], ['always', 'Всегда (новинка ещё в пути)'], ['no_stock', 'Когда цвета нет ни в одном салоне']]
+            .map(([k, t]) => `<option value="${k}" ${(p.preorder ?? 'off') === k ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+        <label class="field"><span>Ожидаемое поступление</span><input type="date" name="preorder_date" value="${esc(p.preorder_date)}"></label>
+        <label class="field"><span>Условия (необязательно)</span><input name="preorder_note" maxlength="300" value="${esc(p.preorder_note)}" placeholder="Предоплата 30%"></label>
+        <label class="field"><span>Шарттары (каз.)</span><input name="preorder_note_kk" maxlength="300" value="${esc(p.preorder_note_kk)}" placeholder="30% алдын ала төлем"></label>
+      </div>
+      <p class="muted" style="margin:0">На сайте: значок «Предзаказ», дата и кнопка «Оформить предзаказ»; заявка придёт с пометкой «Предзаказ».
+        Заказ оформляется как обычно, когда товар поступил на склад.</p>
+    </details>
     <div class="row-checks">
       <label><input type="checkbox" name="published" ${p.published ? 'checked' : ''}> Показывать на сайте</label>
       <label><input type="checkbox" name="active" ${p.active !== false ? 'checked' : ''}> В продаже</label>
@@ -1182,6 +1197,7 @@ function readProduct(form) {
     name_kk: s(d.name_kk), short_description_kk: s(d.short_description_kk), description_kk: s(d.description_kk),
     attributes_kk: parseAttrs(d.attributes_kk), seo_title_kk: s(d.seo_title_kk), seo_description_kk: s(d.seo_description_kk),
     published: d.published === 'on', active: d.active === 'on',
+    preorder: d.preorder, preorder_date: d.preorder_date || null, preorder_note: s(d.preorder_note), preorder_note_kk: s(d.preorder_note_kk),
   };
   if (d.retail_price !== undefined) p.retail_price = Number(d.retail_price); // поле заблокировано у менеджера при правке
   if (!p.name) throw new Error('Укажите название');
@@ -1371,7 +1387,8 @@ async function pageStock() {
     const list = rows.filter((r) => words.every((w) => `${r.product} ${r.variant} ${r.sku}`.toLowerCase().includes(w)) && (!S.onlyStock || qty(r) > 0));
     const cell = (q) => (q > 0 ? `<span class="badge badge-green">${q}</span>` : `<span class="zero">${q ?? 0}</span>`);
     $('#s-table').innerHTML = table([
-      { t: 'Товар', v: (r) => esc(r.product) }, { t: 'Вариант', v: (r) => esc(r.variant) }, { t: 'Артикул', v: (r) => esc(r.sku) },
+      { t: 'Товар', v: (r) => esc(r.product) + (r.product_active === false ? ` ${badgeOf('Снят с продажи', 'red')}` : '') },
+      { t: 'Вариант', v: (r) => esc(r.variant) }, { t: 'Артикул', v: (r) => esc(r.sku) },
       { t: 'Категория', v: (r) => esc(r.category) },
       ...stockCities().map((c) => ({ t: esc(c.name), num: true, v: (r) => cell(r.by_city[c.name]), f: list.reduce((s, r) => s + (r.by_city[c.name] ?? 0), 0) })),
       { t: 'Всего', num: true, v: (r) => `<b>${r.total}</b>`, f: list.reduce((s, r) => s + r.total, 0) },
@@ -1407,81 +1424,92 @@ async function renderMoves() {
   ], rows);
 }
 
-// Окна складских операций (руководитель). rows — остатки по вариантам из /api/stock
+// Окна складских операций (руководитель). rows — остатки по вариантам из /api/stock.
+// Во всех операциях можно сразу несколько товаров: строки таблицы проводятся одной операцией.
 function openStockOp(op, rows) {
-  const variantOpts = opts(rows.map((r) => ({ id: r.variant_id, name: `${r.product} — ${r.variant} (${r.sku})` })), '— выберите товар —');
+  const name = (r) => `${r.product} — ${r.variant} (${r.sku})${r.product_active === false ? ' · снят с продажи' : ''}`;
+  const variantOpts = opts(rows.map((r) => ({ id: r.variant_id, name: name(r) })), '— выберите товар —');
   const cityOpts = opts(dicts.cities);
   const field = (label, html) => `<label class="field"><span>${label}</span>${html}</label>`;
+  const qtyTitle = op === 'count' ? 'По факту, шт.' : 'Кол-во';
   const T = {
-    receipt: ['📥 Поступление товара на склад', `
-      <div class="form-grid">${field('Город (склад) *', `<select name="city_id">${cityOpts}</select>`)}
-        ${field('Комментарий (поставщик, накладная)', '<input name="comment">')}</div>
-      <div class="table-wrap"><table><thead><tr><th>Товар</th><th class="num">Кол-во</th><th class="num">Сейчас на складе</th><th></th></tr></thead>
-        <tbody id="r-items"></tbody></table></div>
-      <button type="button" class="btn btn-sm" id="r-add">➕ Ещё строка</button>
-      <p class="muted">Нет нужного товара? Сначала заведите его в разделе «🛋 Товары».</p>`],
-    writeoff: ['📤 Списание (брак, повреждение)', `<div class="form-grid">
-      ${field('Город (склад) *', `<select name="city_id">${cityOpts}</select>`)}${field('Товар *', `<select name="variant_id">${variantOpts}</select>`)}
-      ${field('Количество *', '<input name="qty" type="number" min="1" value="1">')}${field('Причина *', '<input name="reason" placeholder="Брак: скол на столешнице">')}</div>`],
-    transfer: ['🔁 Перемещение между городами', `<div class="form-grid">
-      ${field('Откуда *', `<select name="city_id">${cityOpts}</select>`)}${field('Куда *', `<select name="to_city_id">${cityOpts}</select>`)}
-      ${field('Товар *', `<select name="variant_id">${variantOpts}</select>`)}${field('Количество *', '<input name="qty" type="number" min="1" value="1">')}
-      ${field('Комментарий', '<input name="comment">')}</div>`],
-    count: ['📋 Инвентаризация: фактический остаток', `<div class="form-grid">
-      ${field('Город (склад) *', `<select name="city_id">${cityOpts}</select>`)}${field('Товар *', `<select name="variant_id">${variantOpts}</select>`)}
-      ${field('Посчитали по факту, шт. *', '<input name="actual" type="number" min="0">')}${field('Комментарий', '<input name="comment" placeholder="Инвентаризация">')}</div>
-      <p class="muted">Система запишет разницу между фактом и учётом как корректировку.</p>`],
+    receipt: ['📥 Поступление товара на склад', `<div class="form-grid">${field('Город (склад) *', `<select name="city_id">${cityOpts}</select>`)}
+      ${field('Комментарий (поставщик, накладная)', '<input name="comment">')}</div>`,
+      '<p class="muted">Нет нужного товара? Сначала заведите его в разделе «🛋 Товары».</p>'],
+    writeoff: ['📤 Списание (брак, повреждение)', `<div class="form-grid">${field('Город (склад) *', `<select name="city_id">${cityOpts}</select>`)}
+      ${field('Причина *', '<input name="reason" placeholder="Брак: скол на столешнице">')}</div>`, ''],
+    transfer: ['🔁 Перемещение между городами', `<div class="form-grid">${field('Откуда *', `<select name="city_id">${cityOpts}</select>`)}
+      ${field('Куда *', `<select name="to_city_id">${cityOpts}</select>`)}${field('Комментарий', '<input name="comment">')}</div>`,
+      '<p class="muted">Закрываете филиал? Нажмите «Взять все остатки склада» — в таблицу попадут все товары, что числятся в городе «Откуда».</p>'],
+    count: ['📋 Инвентаризация: фактический остаток', `<div class="form-grid">${field('Город (склад) *', `<select name="city_id">${cityOpts}</select>`)}
+      ${field('Комментарий', '<input name="comment" placeholder="Инвентаризация">')}</div>`,
+      '<p class="muted">Впишите, сколько насчитали. Разницу с учётом система запишет как корректировку; строки, где факт совпал с учётом, ничего не меняют.</p>'],
   }[op];
+  const fill = { transfer: '📦 Взять все остатки склада', count: '📦 Все товары склада' }[op];
   const m = openModal(`${modalHead(T[0])}
     <form id="f" style="display:contents" autocomplete="off"><div class="modal-body">${T[1]}
-      <p class="hint-line" id="have"></p><p class="error"></p></div>
-    <div class="modal-footer"><button type="button" class="btn" data-close>Отмена</button><button type="submit" class="btn btn-primary">Провести</button></div></form>`,
+      <div class="table-wrap"><table><thead><tr><th>Товар</th><th class="num">${qtyTitle}</th><th class="num">Сейчас на складе</th><th></th></tr></thead>
+        <tbody id="r-items"></tbody></table></div>
+      <p class="row-actions"><button type="button" class="btn btn-sm" id="r-add">➕ Ещё строка</button>
+        ${fill ? `<button type="button" class="btn btn-sm" id="r-fill">${fill}</button>` : ''}</p>
+      ${T[2]}<p class="error"></p></div>
+    <div class="modal-footer"><span class="muted" id="r-sum"></span><button type="button" class="btn" data-close>Отмена</button><button type="submit" class="btn btn-primary">Провести</button></div></form>`,
   op !== 'receipt');
   const form = $('#f', m);
   const cityName = () => dicts.cities.find((c) => String(c.id) === form.city_id.value)?.name;
   const have = (variantId) => rows.find((r) => String(r.variant_id) === String(variantId))?.by_city[cityName()] ?? 0;
-
-  if (op === 'receipt') {
-    const addRow = () => {
-      const tr = $('#r-items', m).insertRow();
-      tr.innerHTML = `<td><select class="r-v" style="min-width:280px">${variantOpts}</select></td>
-        <td class="num"><input class="r-q" type="number" min="1" value="1" style="width:90px"></td>
-        <td class="num r-have">—</td><td><button type="button" class="link r-rm">✕</button></td>`;
-      $('.r-rm', tr).addEventListener('click', () => tr.remove());
-    };
-    const refresh = () => $$('#r-items tr', m).forEach((tr) => { $('.r-have', tr).textContent = $('.r-v', tr).value ? have($('.r-v', tr).value) : '—'; });
-    $('#r-items', m).addEventListener('change', refresh);
-    form.city_id.addEventListener('change', refresh);
-    $('#r-add', m).addEventListener('click', addRow);
-    addRow();
-  } else {
-    // Подсказка: сколько сейчас числится в выбранном городе
-    const hint = () => { $('#have', m).textContent = form.variant_id.value ? `Сейчас в городе ${cityName()}: ${have(form.variant_id.value)} шт.` : ''; };
-    form.addEventListener('change', hint);
-  }
+  const lines = () => $$('#r-items tr', m);
+  const refresh = () => {
+    lines().forEach((tr) => { $('.r-have', tr).textContent = $('.r-v', tr).value ? have($('.r-v', tr).value) : '—'; });
+    const n = lines().filter((tr) => $('.r-v', tr).value).length;
+    $('#r-sum', m).textContent = n ? `Товаров в операции: ${n}` : '';
+  };
+  const addRow = (variantId = '', qty = op === 'count' ? '' : 1) => {
+    const tr = $('#r-items', m).insertRow();
+    tr.innerHTML = `<td><select class="r-v" style="min-width:280px">${variantOpts}</select></td>
+      <td class="num"><input class="r-q" type="number" min="${op === 'count' ? 0 : 1}" value="${qty}" style="width:90px"></td>
+      <td class="num r-have">—</td><td><button type="button" class="link r-rm" title="Убрать строку">✕</button></td>`;
+    $('.r-v', tr).value = variantId;
+    $('.r-rm', tr).addEventListener('click', () => { tr.remove(); refresh(); });
+  };
+  // Заполнить таблицу товарами склада: для перемещения — всё, что есть, целиком; для инвентаризации — все товары с текущим учётом
+  $('#r-fill', m)?.addEventListener('click', () => {
+    const here = (r) => r.by_city[cityName()] ?? 0;
+    const list = rows.filter((r) => (op === 'transfer' ? here(r) > 0 : r.product_active !== false || here(r) !== 0));
+    if (!list.length) return toast(`В городе ${cityName()} нет товара`, 'error');
+    $('#r-items', m).innerHTML = '';
+    list.forEach((r) => addRow(r.variant_id, op === 'transfer' ? here(r) : Math.max(0, here(r))));
+    refresh();
+  });
+  $('#r-items', m).addEventListener('change', refresh);
+  form.city_id.addEventListener('change', refresh);
+  $('#r-add', m).addEventListener('click', () => { addRow(); refresh(); });
+  addRow();
 
   onSubmit(form, async (d) => {
     const city_id = Number(d.city_id);
-    if (op === 'receipt') {
-      const items = $$('#r-items tr', m).map((tr) => ({ variant_id: Number($('.r-v', tr).value), qty: Number($('.r-q', tr).value) }))
-        .filter((i) => i.variant_id);
-      if (!items.length) throw new Error('Выберите хотя бы один товар');
-      if (items.some((i) => !(i.qty >= 1))) throw new Error('Количество должно быть больше нуля');
-      await api('/stock/receipt', { city_id, items, comment: d.comment });
-      toast(`Поступление проведено: ${items.reduce((s, i) => s + i.qty, 0)} шт. в ${cityName()}`, 'success');
+    const items = lines().map((tr) => ({ variant_id: Number($('.r-v', tr).value), q: $('.r-q', tr).value }))
+      .filter((i) => i.variant_id);
+    if (!items.length) throw new Error('Выберите хотя бы один товар');
+    if (new Set(items.map((i) => i.variant_id)).size !== items.length) throw new Error('Один и тот же товар выбран в двух строках — объедините их');
+    if (op === 'count') {
+      if (items.some((i) => i.q === '' || !(Number(i.q) >= 0))) throw new Error('Укажите фактический остаток в каждой строке');
+      const r = await api('/stock/count', { city_id, items: items.map((i) => ({ variant_id: i.variant_id, actual: Number(i.q) })), comment: d.comment });
+      toast(r.changed ? `Исправлено строк: ${r.changed}, итог ${r.diff > 0 ? '+' : ''}${r.diff} шт.` : 'Остатки совпали с учётом', 'success');
     } else {
-      if (!d.variant_id) throw new Error('Выберите товар');
-      const variant_id = Number(d.variant_id);
-      if (op === 'writeoff') {
-        await api('/stock/writeoff', { city_id, variant_id, qty: Number(d.qty), reason: d.reason });
-        toast(`Списано ${d.qty} шт.`, 'success');
-      } else if (op === 'transfer') {
-        await api('/stock/transfer', { from_city_id: city_id, to_city_id: Number(d.to_city_id), variant_id, qty: Number(d.qty), comment: d.comment });
-        toast(`Перемещено ${d.qty} шт.`, 'success');
+      if (items.some((i) => !(Number(i.q) >= 1))) throw new Error('Количество должно быть больше нуля');
+      const list = items.map((i) => ({ variant_id: i.variant_id, qty: Number(i.q) }));
+      const total = list.reduce((s, i) => s + i.qty, 0);
+      if (op === 'receipt') {
+        await api('/stock/receipt', { city_id, items: list, comment: d.comment });
+        toast(`Поступление проведено: ${total} шт. в ${cityName()}`, 'success');
+      } else if (op === 'writeoff') {
+        await api('/stock/writeoff', { city_id, items: list, reason: d.reason });
+        toast(`Списано ${total} шт.`, 'success');
       } else {
-        if (d.actual === '') throw new Error('Укажите фактический остаток');
-        const { diff } = await api('/stock/count', { city_id, variant_id, actual: Number(d.actual), comment: d.comment });
-        toast(diff ? `Остаток исправлен: ${diff > 0 ? '+' : ''}${diff} шт.` : 'Остаток совпал с учётом', 'success');
+        if (d.to_city_id === d.city_id) throw new Error('Города «Откуда» и «Куда» совпадают');
+        await api('/stock/transfer', { from_city_id: city_id, to_city_id: Number(d.to_city_id), items: list, comment: d.comment });
+        toast(`Перемещено ${total} шт.`, 'success');
       }
     }
     closeModal();
@@ -1652,7 +1680,7 @@ async function pageLeads() {
       { t: 'Дата', v: (r) => new Date(r.created_at).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' }) },
       { t: 'Покупатель', v: (r) => `<b>${esc(r.name)}</b><div>${showPhone(r.phone)}</div>${r.lang === 'kk' ? '<span class="muted">🇰🇿 каз.</span>' : ''}` },
       { t: 'Город', v: (r) => esc(r.city ?? '—') },
-      { t: 'Товар', v: (r) => (r.product ? `<a href="/product/${esc(r.product_slug)}/" target="_blank" rel="noopener">${esc(r.product)}</a>${r.variant ? `<div class="muted">${esc(r.variant)} · ${esc(r.sku)}</div>` : ''}` : '—') },
+      { t: 'Товар', v: (r) => (r.preorder ? `${badgeOf('🕒 Предзаказ', 'yellow')} ` : '') + (r.product ? `<a href="/product/${esc(r.product_slug)}/" target="_blank" rel="noopener">${esc(r.product)}</a>${r.variant ? `<div class="muted">${esc(r.variant)} · ${esc(r.sku)}</div>` : ''}` : '—') },
       { t: 'Комментарий покупателя', v: (r) => esc(r.message ?? '') + (r.utm?.utm_source ? `<div class="muted">реклама: ${esc(r.utm.utm_source)}${r.utm.utm_campaign ? ' / ' + esc(r.utm.utm_campaign) : ''}</div>` : '') },
       { t: 'Статус', v: (r) => `<select class="l-status">${Object.entries(LEAD_STATUS).map(([k, [t]]) => `<option value="${k}" ${k === r.status ? 'selected' : ''}>${t}</option>`).join('')}</select>
           <div class="muted">${esc(r.manager ?? '')}</div>` },
@@ -1676,6 +1704,47 @@ async function pageLeads() {
   $$('[data-lorder]').forEach((b) => b.addEventListener('click', () => {
     const r = all.find((x) => x.id === Number(b.dataset.lorder));
     openCreate({ phone: r.phone, first_name: r.name }, null, r).catch((x) => showError(x));
+  }));
+}
+
+// ================= Отзывы о товарах =================
+// Новый отзыв с сайта не виден покупателям, пока руководитель его не опубликует
+const REVIEW_STATUS = { new: ['Новый', 'red'], approved: ['Опубликован', 'green'], rejected: ['Отклонён', 'gray'] };
+let reviewTab = 'new';
+
+async function pageReviews() {
+  const all = await api('/reviews');
+  const rows = all.filter((r) => reviewTab === 'all' || r.status === reviewTab);
+  const count = (st) => all.filter((r) => r.status === st).length;
+  const stars = (n) => `<span class="stars-crm" title="${n} из 5">${'★'.repeat(n)}<span>${'★'.repeat(5 - n)}</span></span>`;
+  main.innerHTML = `
+    <div class="header"><h1>⭐ Отзывы о товарах</h1>
+      <div class="header-right"><div class="tabs">${[['new', `Новые (${count('new')})`], ['approved', `Опубликованные (${count('approved')})`], ['rejected', 'Отклонённые'], ['all', 'Все']]
+        .map(([k, t]) => `<button class="tab ${k === reviewTab ? 'active' : ''}" data-rtab="${k}">${t}</button>`).join('')}</div></div></div>
+    <div class="table-wrap">${table([
+      { t: 'Дата', v: (r) => new Date(r.created_at).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' }) },
+      { t: 'Товар', v: (r) => `<a href="/product/${esc(r.product_slug)}/#reviews" target="_blank" rel="noopener">${esc(r.product)}</a>` },
+      { t: 'Покупатель', v: (r) => `<b>${esc(r.name)}</b>${r.lang === 'kk' ? '<div class="muted">🇰🇿 каз.</div>' : ''}` },
+      { t: 'Оценка', v: (r) => stars(r.rating) },
+      { t: 'Отзыв', v: (r) => `<div class="review-text">${esc(r.body)}</div>` },
+      { t: 'Статус', v: (r) => badgeOf(...REVIEW_STATUS[r.status]) + (r.moderator ? `<div class="muted">${esc(r.moderator)}</div>` : '') },
+      { t: '', v: (r) => (isOwner() ? `<div class="row-actions" style="margin:0">
+          ${r.status !== 'approved' ? `<button class="btn btn-sm btn-primary" data-rset="approved" data-id="${r.id}">✓ Опубликовать</button>` : ''}
+          ${r.status !== 'rejected' ? `<button class="btn btn-sm" data-rset="rejected" data-id="${r.id}">✕ Отклонить</button>` : ''}
+          <button class="btn btn-sm" data-rdel="${r.id}" title="Удалить совсем">🗑</button></div>` : '') },
+    ], rows, (r) => (r.status === 'new' ? 'class="row-new"' : ''))}</div>
+    <p class="muted">Отзывы оставляют покупатели внизу страницы товара. На сайте — только опубликованные: под товаром и случайные на главной.
+      ${isOwner() ? 'Отклонённый отзыв можно опубликовать позже; удалённый — не вернуть.' : 'Публикует отзывы руководитель.'}</p>`;
+
+  const reload = async (msg) => { toast(msg, 'success'); await refreshLeadCount(); await pageReviews(); };
+  $$('[data-rtab]').forEach((b) => b.addEventListener('click', () => { reviewTab = b.dataset.rtab; pageReviews().catch((x) => showError(x)); }));
+  $$('[data-rset]').forEach((b) => b.addEventListener('click', async () => {
+    try { await api(`/reviews/${b.dataset.id}`, { status: b.dataset.rset }); await reload(b.dataset.rset === 'approved' ? 'Отзыв опубликован — на сайте появится в течение минуты' : 'Отзыв отклонён'); } catch (x) { showError(x); }
+  }));
+  // Удаление в два нажатия, без системного окна подтверждения
+  $$('[data-rdel]').forEach((b) => b.addEventListener('click', async () => {
+    if (!b.dataset.sure) { b.dataset.sure = '1'; b.textContent = 'Удалить?'; return; }
+    try { await api(`/reviews/${b.dataset.rdel}/delete`, {}); await reload('Отзыв удалён'); } catch (x) { showError(x); }
   }));
 }
 

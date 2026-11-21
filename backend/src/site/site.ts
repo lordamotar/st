@@ -1,6 +1,6 @@
 // Публичный сайт: страницы собираются на сервере из базы (v_catalog*, v_site_*),
 // поисковики и ИИ-ассистенты получают готовый HTML с разметкой schema.org.
-// Адреса: /, /catalog/, /catalog/<категория>/, /product/<товар>/, /<город>/, /<город>/<категория>/,
+// Адреса: /, /catalog/, /catalog/<категория>/, /catalog/<категория>/<товар>/, /<город>/, /<город>/<категория>/,
 // /delivery/, /contacts/, /privacy/; казахская версия — те же адреса с /kk в начале.
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createHash } from 'node:crypto';
@@ -20,10 +20,13 @@ const ASSETS = fileURLToPath(new URL('../../site', import.meta.url));
 const ver = (f: string) => createHash('md5').update(readFileSync(`${ASSETS}/${f}`)).digest('hex').slice(0, 8);
 const CSS = `/assets/site.css?v=${ver('site.css')}`;
 const JS = `/assets/site.js?v=${ver('site.js')}`;
+// Картинки в /assets кэшируются браузером надолго: метка версии меняется вместе с файлом
+const LOGO = `/assets/logo.png?v=${ver('logo.png')}`;
+const ICON = `/assets/icon.png?v=${ver('icon.png')}`;
 
 // ---------- Данные ----------
 type Row = Record<string, any>;
-type Data = { cities: Row[]; cats: Row[]; products: Row[]; refs: Row[]; pages: Row[]; faq: Row[] };
+type Data = { cities: Row[]; cats: Row[]; products: Row[]; refs: Row[]; pages: Row[]; faq: Row[]; reviews: Row[] };
 
 // Каталог маленький и меняется редко: держим в памяти 30 секунд, чтобы не ходить в базу на каждый запрос
 let cache: { at: number; data: Data } | null = null;
@@ -36,6 +39,7 @@ async function data(): Promise<Data> {
     refs: (await c.query('SELECT * FROM v_site_refs ORDER BY kind, id')).rows,
     pages: (await c.query('SELECT * FROM v_site_pages ORDER BY sort_order, id')).rows,
     faq: (await c.query('SELECT * FROM v_site_faq ORDER BY sort_order, id')).rows,
+    reviews: (await c.query('SELECT * FROM v_site_reviews ORDER BY created_at DESC, id DESC')).rows,
   }));
   cache = { at: Date.now(), data: d };
   return d;
@@ -50,7 +54,6 @@ const cityName = (c: Row, l: Lang) => loc(l, c.name, c.name_kk);
 const cityIn = (c: Row, l: Lang) => (l === 'kk' ? c.name_kk_in : c.name_in);
 const catName = (c: Row, l: Lang) => loc(l, c.name, c.name_kk);
 const prodName = (p: Row, l: Lang) => loc(l, p.name, p.name_kk);
-const prodShort = (p: Row, l: Lang) => loc(l, p.short_description ?? '', p.short_description_kk);
 const phoneHref = (p: string) => `tel:+${p}`;
 const phoneText = (p: string) => `+7 (${p.slice(1, 4)}) ${p.slice(4, 7)}-${p.slice(7, 9)}-${p.slice(9)}`;
 const waHref = (p: string, text = '') => `https://wa.me/${p}${text ? '?text=' + encodeURIComponent(text) : ''}`;
@@ -61,13 +64,21 @@ const priceText = (p: Row, l: Lang) => {
   if (Number(p.price_from) === Number(p.price_to)) return money(p.price_from);
   return l === 'kk' ? `${money(p.price_from)} ${T.kk.priceFrom}` : `${T.ru.priceFrom} ${money(p.price_from)}`;
 };
+// Предзаказ: «всегда» — весь товар; «нет в наличии» — цвет (или товар), которого нет ни в одном салоне
+const isPre = (p: Row, cityIds: number[]) => p.preorder === 'always' || (p.preorder === 'no_stock' && !cityIds.length);
+const preText = (p: Row, l: Lang) => {
+  const date = p.preorder_date
+    ? new Date(`${p.preorder_date}T00:00`).toLocaleDateString(l === 'kk' ? 'kk-KZ' : 'ru-RU', { day: 'numeric', month: 'long' }) : '';
+  const note = loc(l, p.preorder_note ?? '', p.preorder_note_kk);
+  return `${T[l].preorder}${date ? `, ${T[l].arrives} ~${date}` : ''}${note ? `. ${note}` : ''}`;
+};
 const abs = (path: string) => (path.startsWith('http') ? path : SITE_URL + path);
 
 const U = {
   home: (l: Lang) => `${pre(l)}/`,
   catalog: (l: Lang) => `${pre(l)}/catalog/`,
   cat: (l: Lang, slug: string) => `${pre(l)}/catalog/${slug}/`,
-  product: (l: Lang, slug: string) => `${pre(l)}/product/${slug}/`,
+  product: (l: Lang, p: Row) => `${pre(l)}/catalog/${p.category_slug}/${p.slug}/`,
   city: (l: Lang, slug: string) => `${pre(l)}/${slug}/`,
   cityCat: (l: Lang, city: string, cat: string) => `${pre(l)}/${city}/${cat}/`,
   delivery: (l: Lang) => `${pre(l)}/delivery/`,
@@ -118,7 +129,7 @@ const faqLd = (qa: [string, string][]) => ({
 });
 const listLd = (products: Row[], l: Lang) => ({
   '@type': 'ItemList',
-  itemListElement: products.map((p, i) => ({ '@type': 'ListItem', position: i + 1, url: abs(U.product(l, p.slug)), name: prodName(p, l) })),
+  itemListElement: products.map((p, i) => ({ '@type': 'ListItem', position: i + 1, url: abs(U.product(l, p)), name: prodName(p, l) })),
 });
 
 // ---------- Общие куски страницы ----------
@@ -141,8 +152,12 @@ function analytics() {
 function header(l: Lang, path: string, d: Data) {
   const t = T[l];
   const other = t.other;
-  return `<header class="hdr"><div class="wrap hdr-in">
-    <a class="logo" href="${U.home(l)}">${esc(SITE_NAME)}</a>
+  return `<div class="topbar"><div class="wrap topbar-in">
+    <span>${t.ourSalons}: ${d.cities.map((c) => `<a href="${U.city(l, c.slug)}">${esc(cityName(c, l))}</a>`).join(' · ')}</span>
+    <a class="lang" href="${pre(other)}${path}" hreflang="${T[other].htmlLang}" lang="${T[other].htmlLang}">${t.switchLabel}</a>
+  </div></div>
+  <header class="hdr"><div class="wrap hdr-in">
+    <a class="logo" href="${U.home(l)}"><img src="${ICON}" alt="" width="40" height="40">${esc(SITE_NAME)}</a>
     <nav class="nav" aria-label="${esc(t.catalog)}">
       <a href="${U.catalog(l)}">${t.catalog}</a>
       ${d.cats.map((c) => `<a href="${U.cat(l, c.slug)}" class="nav-cat">${esc(catName(c, l))}</a>`).join('')}
@@ -151,19 +166,18 @@ function header(l: Lang, path: string, d: Data) {
     </nav>
     <details class="cities"><summary>📍 ${t.city}</summary><div class="cities-menu">
       ${d.cities.map((c) => `<a href="${U.city(l, c.slug)}">${esc(cityName(c, l))}</a>`).join('')}</div></details>
-    <a class="lang" href="${pre(other)}${path}" hreflang="${T[other].htmlLang}" lang="${T[other].htmlLang}">${t.switchLabel}</a>
   </div></header>`;
 }
 
 function footer(l: Lang, d: Data) {
   const t = T[l];
   return `<footer class="ftr"><div class="wrap ftr-grid">
-    <div><div class="logo">${esc(SITE_NAME)}</div><p class="muted">${esc(t.desc.home(joinList(d.cities.map((c) => cityName(c, l)), l)))}</p></div>
+    <div><img class="ftr-logo" src="${LOGO}" alt="${esc(SITE_NAME)}" width="120" height="120" loading="lazy"><p class="muted">${esc(t.desc.home(joinList(d.cities.map((c) => cityName(c, l)), l)))}</p></div>
     <div><h3>${t.catalog}</h3>${d.cats.map((c) => `<a href="${U.cat(l, c.slug)}">${esc(catName(c, l))}</a>`).join('')}</div>
     <div><h3>${t.ourSalons}</h3>${d.cities.map((c) => `<a href="${U.city(l, c.slug)}">${esc(t.furnitureIn(cityIn(c, l)))}</a>`).join('')}</div>
     <div><h3>${esc(SITE_NAME)}</h3>${d.pages.filter((pg) => pg.in_footer || pg.system).map((pg) =>
       `<a href="${U.page(l, pg.slug)}">${esc(loc(l, pg.title, pg.title_kk))}</a>`).join('')}</div>
-  </div><div class="wrap muted small">© ${new Date().getFullYear()} ${esc(SITE_NAME)}</div></footer>`;
+  </div><div class="wrap ftr-bottom small">© ${new Date().getFullYear()} ${esc(SITE_NAME)}</div></footer>`;
 }
 
 function layout(p: Page) {
@@ -188,7 +202,12 @@ ${p.noindex ? '<meta name="robots" content="noindex, follow">' : `<link rel="can
 <meta property="og:url" content="${url}">
 <meta property="og:locale" content="${t.ogLocale}">
 ${p.image ? `<meta property="og:image" content="${esc(abs(p.image))}"><meta name="twitter:card" content="summary_large_image">` : '<meta name="twitter:card" content="summary">'}
-<meta name="theme-color" content="#1f3b2d">
+<meta name="theme-color" content="#111111">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png?v=${ver('apple-touch-icon.png')}">
 ${p.preload ? `<link rel="preload" as="image" href="${esc(p.preload)}" fetchpriority="high">` : ''}
 <link rel="stylesheet" href="${CSS}">
 <link rel="alternate" type="text/plain" href="/llms.txt" title="llms.txt">
@@ -209,6 +228,9 @@ function crumbs(items: [string, string][]) {
     i === items.length - 1 ? `<span aria-current="page">${esc(name)}</span>` : `<a href="${url}">${esc(name)}</a>`).join('<span>/</span>')}</nav>`;
 }
 
+const pageHead = (trail: [string, string][], title: string, intro = '') =>
+  `<div class="page-head">${crumbs(trail)}<h1>${esc(title)}</h1>${intro ? `<p class="lead-text">${esc(intro)}</p>` : ''}</div>`;
+
 const placeholder = (name: string) => `<div class="ph" aria-hidden="true">${esc(name.split(/\s+/).slice(0, 2).map((w) => w[0]).join(''))}</div>`;
 
 function card(p: Row, l: Lang, d: Data, i = 9) {
@@ -217,13 +239,14 @@ function card(p: Row, l: Lang, d: Data, i = 9) {
   const img = p.main_image
     ? `<img src="${esc(p.main_image)}" alt="${esc(loc(l, p.main_image_alt ?? p.name, p.name_kk))}" ${i < 4 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" width="600" height="450">`
     : placeholder(prodName(p, l));
+  const preorder = isPre(p, p.city_ids);
   return `<article class="card">
-    <a href="${U.product(l, p.slug)}" class="card-img">${img}</a>
+    <a href="${U.product(l, p)}" class="card-img" tabindex="-1">${img}
+      ${preorder ? `<span class="badge pre">🕒 ${t.preorder}</span>` : ''}<span class="card-more">${t.details}</span></a>
     <div class="card-body">
-      <h3><a href="${U.product(l, p.slug)}">${esc(prodName(p, l))}</a></h3>
-      <p class="muted">${esc(prodShort(p, l))}</p>
-      <div class="card-foot"><b class="price">${priceText(p, l)}</b>
-        <span class="stock ${cities.length ? 'yes' : ''}">${cities.length ? `${t.inStock}: ${esc(cities.join(', '))}` : t.onOrder}</span></div>
+      <h3><a href="${U.product(l, p)}">${esc(prodName(p, l))}</a></h3>
+      <b class="price">${priceText(p, l)}</b>
+      ${preorder ? '' : `<span class="stock ${cities.length ? 'yes' : ''}">${cities.length ? `${t.inStock}: ${esc(cities.join(', '))}` : t.onOrder}</span>`}
     </div></article>`;
 }
 const grid = (products: Row[], l: Lang, d: Data) => `<div class="grid">${products.map((p, i) => card(p, l, d, i)).join('')}</div>`;
@@ -245,6 +268,42 @@ function leadForm(l: Lang, d: Data, opts: { city?: string; product?: Row; sku?: 
     <p class="small muted">${t.consent(U.privacy(l))}</p>
     <p class="form-msg" role="status" aria-live="polite"></p>
   </form>`;
+}
+
+// ---------- Отзывы ----------
+const stars = (n: number, l: Lang) => `<span class="stars" role="img" aria-label="${T[l].stars(n)}">${'★'.repeat(n)}<span>${'★'.repeat(5 - n)}</span></span>`;
+const reviewDate = (r: Row, l: Lang) => new Date(r.created_at).toLocaleDateString(l === 'kk' ? 'kk-KZ' : 'ru-RU', { day: 'numeric', month: 'long', year: 'numeric' });
+const productReviews = (d: Data, productId: number) => d.reviews.filter((r) => r.product_id === productId);
+const avgRating = (list: Row[]) => Math.round((list.reduce((a, r) => a + r.rating, 0) / list.length) * 10) / 10;
+
+function reviewCard(r: Row, l: Lang, withProduct = false) {
+  return `<article class="review">
+    <div class="review-head">${stars(r.rating, l)}<time datetime="${new Date(r.created_at).toISOString().slice(0, 10)}">${reviewDate(r, l)}</time></div>
+    <p>${esc(r.body)}</p>
+    <footer><b>${esc(r.name)}</b>${withProduct ? ` · <a href="${U.product(l, { slug: r.product_slug, category_slug: r.category_slug })}">${esc(loc(l, r.product_name, r.product_name_kk))}</a>` : ''}</footer>
+  </article>`;
+}
+
+function reviewsBlock(p: Row, l: Lang, d: Data, sent: boolean) {
+  const t = T[l];
+  const list = productReviews(d, p.id);
+  return `<section class="reviews" id="reviews">
+    <div class="reviews-head"><h2>${t.reviews}</h2>
+      ${list.length ? `<p class="reviews-sum"><b>${String(avgRating(list)).replace('.', ',')}</b>${stars(Math.round(avgRating(list)), l)}<span class="muted">${t.reviewsOf(list.length)}</span></p>` : ''}</div>
+    ${list.length ? `<div class="review-list">${list.map((r) => reviewCard(r, l)).join('')}</div>` : `<p class="muted">${t.reviewsEmpty}</p>`}
+    <form class="review-form" id="review-form" method="post" action="/api/reviews" novalidate>
+      <h3>${t.reviewAdd}</h3>
+      <input type="hidden" name="product" value="${esc(p.slug)}"><input type="hidden" name="lang" value="${l}">
+      <div class="hp" aria-hidden="true"><label>Website <input name="website" tabindex="-1" autocomplete="off"></label></div>
+      <fieldset class="rate"><legend>${t.reviewRating} *</legend>
+        <span class="rate-stars">${[5, 4, 3, 2, 1].map((n) => `<input type="radio" name="rating" value="${n}" id="rate-${n}" ${n === 5 ? 'checked' : ''}><label for="rate-${n}" title="${t.stars(n)}">★</label>`).join('')}</span>
+      </fieldset>
+      <label>${t.name} *<input name="name" required maxlength="60" autocomplete="given-name"></label>
+      <label>${t.reviewText} *<textarea name="body" required minlength="3" maxlength="2000" rows="4" placeholder="${esc(t.reviewTextPh)}"></textarea></label>
+      <button class="btn btn-primary" type="submit">${t.reviewSend}</button>
+      <p class="form-msg ${sent ? 'ok' : ''}" role="status" aria-live="polite">${sent ? t.reviewSent : ''}</p>
+    </form>
+  </section>`;
 }
 
 function faqBlock(qa: [string, string][], l: Lang) {
@@ -290,16 +349,19 @@ const pageSeo = (pg: Row | undefined, l: Lang, title: string, desc: string) => (
 function salonCard(c: Row, l: Lang, withLink = true) {
   const t = T[l];
   const addr = c.address ? loc(l, c.address, c.address_kk) : null;
+  const row = (label: string, value: string) => `<div><dt>${label}</dt><dd>${value}</dd></div>`;
   return `<article class="salon">
     <h3>${withLink ? `<a href="${U.city(l, c.slug)}">${esc(cityName(c, l))}</a>` : esc(cityName(c, l))}</h3>
-    ${addr ? `<p><span class="muted">${t.address}:</span> ${esc(addr)}</p>` : ''}
-    ${c.opening_hours ? `<p><span class="muted">${t.hours}:</span> ${esc(humanHours(c.opening_hours, l))}</p>` : ''}
-    ${!addr && !c.opening_hours ? `<p class="muted">${t.askManager}</p>` : ''}
-    <p class="salon-actions">
-      ${c.phone ? `<a class="btn" href="${phoneHref(c.phone)}">${t.call}: ${phoneText(c.phone)}</a>` : ''}
+    <dl class="salon-info">
+      ${addr ? row(t.address, esc(addr)) : ''}
+      ${c.phone ? row(t.phone, `<a href="${phoneHref(c.phone)}">${phoneText(c.phone)}</a>`) : ''}
+      ${c.opening_hours ? row(t.hours, esc(humanHours(c.opening_hours, l))) : ''}
+    </dl>
+    ${!addr && !c.phone && !c.opening_hours ? `<p class="muted">${t.askManager}</p>` : ''}
+    ${c.whatsapp || c.map_url ? `<p class="salon-actions">
       ${c.whatsapp ? `<a class="btn btn-wa" href="${waHref(c.whatsapp)}" rel="nofollow noopener" target="_blank">${t.writeWhatsapp}</a>` : ''}
       ${c.map_url ? `<a class="btn" href="${esc(c.map_url)}" rel="noopener" target="_blank">${t.onMap}</a>` : ''}
-    </p></article>`;
+    </p>` : ''}</article>`;
 }
 
 // «Mo-Su 10:00-20:00» → «Пн–Вс 10:00–20:00»
@@ -310,25 +372,35 @@ function humanHours(s: string, l: Lang) {
   return s.replace(/\b(Mo|Tu|We|Th|Fr|Sa|Su)\b/g, (m) => days[m][l === 'kk' ? 1 : 0]).replace(/-/g, '–');
 }
 
+const shuffle = <X>(a: X[]) => a.map((x) => [Math.random(), x] as const).sort((x, y) => x[0] - y[0]).map((x) => x[1]);
+
 // ---------- Страницы ----------
 function pageHome(l: Lang, d: Data) {
   const t = T[l];
   const citiesIn = joinList(d.cities.map((c) => (l === 'kk' ? cityName(c, l) : cityIn(c, l))), l);
   const faq = commonFaq(l, d);
   const body = `
-    <section class="hero"><div>
+    <section class="hero"><div class="hero-text">
+      <p class="eyebrow">${esc(SITE_NAME)}</p>
       <h1>${esc(t.heroTitle(citiesIn))}</h1>
       <p class="lead-text">${t.heroText}</p>
-      <p><a class="btn btn-primary" href="${U.catalog(l)}">${t.toCatalog}</a> <a class="btn" href="#lead">${t.leadTitle}</a></p>
-    </div></section>
-    <section><h2>${t.categories}</h2><div class="cats">${d.cats.map((c) => {
-      const prices = d.products.filter((p) => p.category_slug === c.slug).map((p) => Number(p.price_from));
-      return `<a class="cat" href="${U.cat(l, c.slug)}"><b>${esc(catName(c, l))}</b>
-        <span class="muted">${c.products_count} · ${l === 'kk' ? `${money(Math.min(...prices))} ${t.priceFrom}` : `${t.priceFrom} ${money(Math.min(...prices))}`}</span></a>`;
+      <p class="hero-actions"><a class="btn btn-accent" href="${U.catalog(l)}">${t.toCatalog}</a> <a class="btn btn-ghost" href="#lead">${t.leadTitle}</a></p>
+    </div><img class="hero-art" src="${LOGO}" alt="" width="512" height="512" fetchpriority="high"></section>
+    <section class="block"><h2>${t.categories}</h2><div class="cats">${d.cats.map((c) => {
+      const inCat = d.products.filter((p) => p.category_slug === c.slug);
+      const prices = inCat.map((p) => Number(p.price_from));
+      const photo = inCat.find((p) => p.main_image);
+      return `<a class="cat" href="${U.cat(l, c.slug)}">
+        <span class="cat-img">${photo ? `<img src="${esc(photo.main_image)}" alt="" loading="lazy" width="600" height="450">` : placeholder(catName(c, l))}</span>
+        <span class="cat-text"><b>${esc(catName(c, l))}</b>
+        <span>${c.products_count} · ${l === 'kk' ? `${money(Math.min(...prices))} ${t.priceFrom}` : `${t.priceFrom} ${money(Math.min(...prices))}`}</span>
+        <span class="cat-more">${t.details} →</span></span></a>`;
     }).join('')}</div></section>
-    <section><h2>${t.popular}</h2>${grid(d.products.slice(0, 8), l, d)}</section>
-    <section><h2>${t.ourSalons}</h2><div class="salons">${d.cities.map((c) => salonCard(c, l)).join('')}</div></section>
-    <section><h2>${t.howToBuy}</h2><ol class="steps">${t.steps.map(([h, p]) => `<li><b>${h}</b><span>${p}</span></li>`).join('')}</ol></section>
+    <section class="block"><h2>${t.popular}</h2>${grid(d.products.slice(0, 8), l, d)}
+      <p class="block-more"><a class="btn" href="${U.catalog(l)}">${t.toCatalog}</a></p></section>
+    <section class="block band"><h2>${t.howToBuy}</h2><ol class="steps">${t.steps.map(([h, p]) => `<li><b>${h}</b><span>${p}</span></li>`).join('')}</ol></section>
+    <section class="block"><h2>${t.ourSalons}</h2><div class="salons">${d.cities.map((c) => salonCard(c, l)).join('')}</div></section>
+    ${d.reviews.length ? `<section class="block reviews-home"><h2>${t.reviewsHome}</h2><div class="review-list">${shuffle(d.reviews).slice(0, 6).map((r) => reviewCard(r, l, true)).join('')}</div></section>` : ''}
     ${faqBlock(faq, l)}
     ${leadForm(l, d)}`;
   return layout({
@@ -347,10 +419,9 @@ function pageCatalog(l: Lang, d: Data, cat?: Row) {
   if (cat) trail.push([catName(cat, l), U.cat(l, cat.slug)]);
   const from = money(Math.min(...products.map((p) => Number(p.price_from))));
   const intro = cat ? loc(l, cat.intro ?? '', cat.intro_kk) : '';
-  const body = `${crumbs(trail)}
-    <h1>${esc(cat ? catName(cat, l) : t.catalog)}</h1>
-    ${intro ? `<p class="lead-text">${esc(intro)}</p>` : ''}
-    <div class="chips">${d.cats.map((c) => `<a class="chip ${c.slug === cat?.slug ? 'on' : ''}" href="${U.cat(l, c.slug)}">${esc(catName(c, l))} <span>${c.products_count}</span></a>`).join('')}</div>
+  const body = `${pageHead(trail, cat ? catName(cat, l) : t.catalog, intro)}
+    <div class="chips">
+      <a class="chip ${cat ? '' : 'on'}" href="${U.catalog(l)}">${t.allProducts} <span>${d.products.length}</span></a>${d.cats.map((c) => `<a class="chip ${c.slug === cat?.slug ? 'on' : ''}" href="${U.cat(l, c.slug)}">${esc(catName(c, l))} <span>${c.products_count}</span></a>`).join('')}</div>
     ${grid(products, l, d)}
     ${cat ? `<section><h2>${t.ourSalons}</h2><div class="chips">${d.cities.map((c) =>
       `<a class="chip" href="${U.cityCat(l, c.slug, cat.slug)}">${esc(t.catIn(catName(cat, l), cityIn(c, l)))}</a>`).join('')}</div></section>` : ''}
@@ -363,12 +434,13 @@ function pageCatalog(l: Lang, d: Data, cat?: Row) {
   });
 }
 
-function productLd(p: Row, l: Lang, url: string) {
+function productLd(p: Row, l: Lang, url: string, reviews: Row[] = []) {
   const name = loc(l, p.name, p.name_kk);
   const images = p.images.map((i: Row) => abs(i.url));
   const offer = (v: Row) => ({
     '@type': 'Offer', url, priceCurrency: 'KZT', price: Number(v.price), itemCondition: 'https://schema.org/NewCondition',
-    availability: v.city_ids.length ? 'https://schema.org/InStock' : 'https://schema.org/BackOrder',
+    availability: isPre(p, v.city_ids) ? 'https://schema.org/PreOrder' : v.city_ids.length ? 'https://schema.org/InStock' : 'https://schema.org/BackOrder',
+    ...(isPre(p, v.city_ids) && p.preorder_date ? { availabilityStarts: p.preorder_date } : {}),
     seller: { '@id': ORG_ID },
   });
   const size = (v: number | null) => (v ? { '@type': 'QuantitativeValue', value: v, unitCode: 'CMT' } : undefined);
@@ -380,6 +452,13 @@ function productLd(p: Row, l: Lang, url: string) {
     ...(images.length ? { image: images } : {}),
     ...(p.width_cm ? { width: size(p.width_cm), depth: size(p.depth_cm), height: size(p.height_cm) } : {}),
     ...(attrs.length ? { additionalProperty: attrs } : {}),
+    ...(reviews.length ? {
+      aggregateRating: { '@type': 'AggregateRating', ratingValue: avgRating(reviews), reviewCount: reviews.length, bestRating: 5, worstRating: 1 },
+      review: reviews.slice(0, 10).map((r) => ({
+        '@type': 'Review', author: { '@type': 'Person', name: r.name }, datePublished: new Date(r.created_at).toISOString().slice(0, 10),
+        reviewBody: r.body, reviewRating: { '@type': 'Rating', ratingValue: r.rating, bestRating: 5, worstRating: 1 },
+      })),
+    } : {}),
   };
   if (p.variants.length === 1) return { '@type': 'Product', ...base, sku: p.variants[0].sku, offers: offer(p.variants[0]) };
   // Несколько цветов — группа товаров: у каждого цвета свой артикул, цена и наличие
@@ -393,13 +472,13 @@ function productLd(p: Row, l: Lang, url: string) {
   };
 }
 
-function pageProduct(l: Lang, d: Data, p: Row) {
+function pageProduct(l: Lang, d: Data, p: Row, reviewSent = false) {
   const t = T[l];
   const name = prodName(p, l);
   const cat = d.cats.find((c) => c.slug === p.category_slug);
   const trail: [string, string][] = [[t.home, U.home(l)], [t.catalog, U.catalog(l)]];
   if (cat) trail.push([catName(cat, l), U.cat(l, cat.slug)]);
-  trail.push([name, U.product(l, p.slug)]);
+  trail.push([name, U.product(l, p)]);
   const v0 = p.variants.find((v: Row) => v.city_ids.length) ?? p.variants[0];
   const prices = p.variants.map((v: Row) => Number(v.price));
   const minPrice = money(Math.min(...prices));
@@ -411,6 +490,14 @@ function pageProduct(l: Lang, d: Data, p: Row) {
   const short = loc(l, p.short_description ?? '', p.short_description_kk);
   const imgs: Row[] = p.images.length ? p.images : [];
   const first = imgs.find((i) => i.variant_id === v0.id) ?? imgs[0];
+  // Строка наличия цвета: в салонах / предзаказ / под заказ (её же подставляет site.js при смене цвета)
+  const stockLine = (v: Row) => {
+    const here = v.city_ids.length ? `✓ ${t.inStockIn}: ${d.cities.filter((c) => v.city_ids.includes(c.id)).map((c) => cityName(c, l)).join(', ')}` : '';
+    if (isPre(p, v.city_ids)) return `🕒 ${preText(p, l)}${here ? ` · ${here}` : ''}`;
+    return here || t.q.stockNone;
+  };
+  const anyPre = p.variants.some((v: Row) => isPre(p, v.city_ids));
+  const noStockAnswer = anyPre ? `${preText(p, l)}.` : t.q.stockNone;
 
   // Факты одним списком — их удобно цитировать поисковикам и ИИ-ассистентам
   const facts = [
@@ -419,17 +506,18 @@ function pageProduct(l: Lang, d: Data, p: Row) {
     dims && `${t.size}: ${dims}.`,
     p.variants.length > 1 && `${l === 'kk' ? 'Түстері' : 'Цвета'}: ${p.variants.map((v: Row) => loc(l, v.name, v.name_kk)).join(', ')}.`,
     ...attrs.map(([k, v]) => `${k}: ${v}.`),
-    stockCities.length ? `${t.inStockIn}: ${stockCities.map((c) => cityName(c, l)).join(', ')}.` : t.q.stockNone,
+    stockCities.length ? `${t.inStockIn}: ${stockCities.map((c) => cityName(c, l)).join(', ')}.` : noStockAnswer,
+    stockCities.length && anyPre && `${preText(p, l)}.`,
   ].filter(Boolean);
   const faq: [string, string][] = [
-    [t.q.stock(name), stockCities.length ? t.q.stockA(stockCities.map((c) => cityName(c, l)).join(', ')) : t.q.stockNone],
+    [t.q.stock(name), stockCities.length ? t.q.stockA(stockCities.map((c) => cityName(c, l)).join(', ')) : noStockAnswer],
     ...(dims ? [[t.q.size(name), `${t.size}: ${dims}.`] as [string, string]] : []),
     ...commonFaq(l, d),
   ];
   const related = d.products.filter((x) => x.category_slug === p.category_slug && x.slug !== p.slug).slice(0, 4);
   const variantsJson = JSON.stringify(p.variants.map((v: Row) => ({
-    id: v.id, sku: v.sku, price: money(v.price), cities: d.cities.filter((c) => v.city_ids.includes(c.id)).map((c) => cityName(c, l)),
-    img: imgs.find((i) => i.variant_id === v.id)?.url ?? null,
+    id: v.id, sku: v.sku, price: money(v.price),
+    img: imgs.find((i) => i.variant_id === v.id)?.url ?? null, stock: stockLine(v), pre: isPre(p, v.city_ids),
   }))).replace(/</g, '\\u003c');
 
   const body = `${crumbs(trail)}
@@ -439,6 +527,7 @@ function pageProduct(l: Lang, d: Data, p: Row) {
       ${imgs.length > 1 ? `<div class="thumbs">${imgs.map((i) => `<button type="button" data-img="${esc(i.url)}"><img src="${esc(i.url)}" alt="${esc(loc(l, i.alt, name))}" loading="lazy" width="120" height="90"></button>`).join('')}</div>` : ''}
     </div>
     <div class="buy">
+      ${cat ? `<a class="eyebrow" href="${U.cat(l, cat.slug)}">${esc(catName(cat, l))}</a>` : ''}
       <h1>${esc(name)}</h1>
       ${short ? `<p class="lead-text">${esc(short)}</p>` : ''}
       <p class="price big" id="price">${money(v0.price)}</p>
@@ -446,11 +535,9 @@ function pageProduct(l: Lang, d: Data, p: Row) {
         <label class="swatch" title="${esc(loc(l, v.name, v.name_kk))}"><input type="radio" name="variant" value="${v.id}" ${v.id === v0.id ? 'checked' : ''}>
           <span style="--c:${esc(v.color_hex ?? '#ccc')}"></span>${esc(loc(l, v.name, v.name_kk))}</label>`).join('')}</fieldset>` : ''}
       <p class="muted small">${t.sku}: <span id="sku">${esc(v0.sku)}</span></p>
-      <p class="stock-line" id="stock">${v0.city_ids.length
-        ? `✓ ${t.inStockIn}: ${esc(d.cities.filter((c) => v0.city_ids.includes(c.id)).map((c) => cityName(c, l)).join(', '))}`
-        : t.q.stockNone}</p>
-      <p><a class="btn btn-primary" href="#lead">${t.leadTitle}</a></p>
-      ${stockCities.length ? `<p class="small">${stockCities.map((c) => `<a href="${U.city(l, c.slug)}">${esc(t.salonIn(cityIn(c, l)))}</a>`).join(' · ')}</p>` : ''}
+      <p class="stock-line ${isPre(p, v0.city_ids) ? 'pre' : ''}" id="stock">${esc(stockLine(v0))}</p>
+      <p><a class="btn btn-primary btn-block" id="lead-btn" href="#lead" data-pre="${t.preorderBtn}" data-std="${t.leadTitle}">${isPre(p, v0.city_ids) ? t.preorderBtn : t.leadTitle}</a></p>
+      ${stockCities.length ? `<p class="buy-info">${stockCities.map((c) => `<a href="${U.city(l, c.slug)}">📍 ${esc(t.salonIn(cityIn(c, l)))}</a>`).join('')}</p>` : ''}
       <script type="application/json" id="variants">${variantsJson}</script>
       <p class="muted small">${l === 'kk' ? 'Баға мен қойма деректері' : 'Цена и наличие на'} ${new Date().toLocaleDateString('ru-RU')}</p>
     </div>
@@ -466,16 +553,17 @@ function pageProduct(l: Lang, d: Data, p: Row) {
   ${desc ? `<section><h2>${t.description}</h2><div class="prose">${desc.split(/\n{2,}/).map((para) => `<p>${esc(para)}</p>`).join('')}</div></section>` : ''}
   ${leadForm(l, d, { product: p, sku: v0.sku, title: `${t.leadProduct}: ${name}` })}
   ${faqBlock(faq, l)}
+  ${reviewsBlock(p, l, d, reviewSent)}
   ${related.length ? `<section><h2>${t.related}</h2>${grid(related, l, d)}</section>` : ''}`;
 
   const seoTitle = loc(l, p.seo_title !== p.name ? p.seo_title : '', p.seo_title_kk !== p.name_kk ? p.seo_title_kk : '');
   return layout({
-    lang: l, path: `/product/${p.slug}/`, d, body, ogType: 'product',
+    lang: l, path: `/catalog/${p.category_slug}/${p.slug}/`, d, body, ogType: 'product',
     title: seoTitle ? `${seoTitle} | ${SITE_NAME}` : t.title.product(name, minPrice, SITE_NAME),
     desc: (loc(l, p.seo_description ?? '', p.seo_description_kk) || short || name) + (dims ? ` ${t.size}: ${dims}.` : '')
       + (stockCities.length ? ` ${t.inStockIn}: ${stockCities.map((c) => cityName(c, l)).join(', ')}.` : ''),
     image: first?.url, preload: first?.url,
-    ld: [crumbsLd(trail), productLd(p, l, abs(U.product(l, p.slug))), faqLd(faq)],
+    ld: [crumbsLd(trail), productLd(p, l, abs(U.product(l, p)), productReviews(d, p.id)), faqLd(faq)],
   });
 }
 
@@ -486,8 +574,7 @@ function pageCity(l: Lang, d: Data, c: Row, cat?: Row) {
   const trail: [string, string][] = [[t.home, U.home(l)], [t.furnitureIn(inCity), U.city(l, c.slug)]];
   if (cat) trail.push([t.catIn(catName(cat, l), inCity), U.cityCat(l, c.slug, cat.slug)]);
   const catsHere = d.cats.filter((k) => d.products.some((p) => p.category_slug === k.slug && p.city_ids.includes(c.id)));
-  const body = `${crumbs(trail)}
-    <h1>${esc(cat ? t.catIn(catName(cat, l), inCity) : t.furnitureIn(inCity))}</h1>
+  const body = `${pageHead(trail, cat ? t.catIn(catName(cat, l), inCity) : t.furnitureIn(inCity))}
     ${cat ? '' : `<div class="salons">${salonCard(c, l, false)}</div>`}
     ${catsHere.length ? `<div class="chips">${catsHere.map((k) => `<a class="chip ${k.slug === cat?.slug ? 'on' : ''}" href="${U.cityCat(l, c.slug, k.slug)}">${esc(catName(k, l))}</a>`).join('')}</div>` : ''}
     <h2>${esc(t.inCityStock(inCity))}</h2>
@@ -513,7 +600,7 @@ function pageDelivery(l: Lang, d: Data) {
   const faq = [...commonFaq(l, d), ...(pg ? faqOf(d, l, pg.id) : [])];
   const list = (kind: string) => `<ul>${d.refs.filter((r) => r.kind === kind).map((r) => `<li>${esc(loc(l, r.name, r.name_kk))}</li>`).join('')}</ul>`;
   const trail: [string, string][] = [[t.home, U.home(l)], [title, U.delivery(l)]];
-  const body = `${crumbs(trail)}<h1>${esc(title)}</h1>
+  const body = `${pageHead(trail, title)}
     <div class="two-col"><section><h2>${t.deliveryMethods}</h2>${list('delivery')}</section>
     <section><h2>${t.payment}</h2>${list('payment')}</section></div>
     ${pageBody(pg, l) ? `<div class="prose">${prose(pageBody(pg, l))}</div>` : ''}
@@ -529,9 +616,14 @@ function pageContacts(l: Lang, d: Data) {
   const title = pageTitle(d, 'contacts', l);
   const faq = pg ? faqOf(d, l, pg.id) : [];
   const trail: [string, string][] = [[t.home, U.home(l)], [title, U.contacts(l)]];
-  const body = `${crumbs(trail)}<h1>${esc(title)}</h1>
-    ${pageBody(pg, l) ? `<div class="prose">${prose(pageBody(pg, l))}</div>` : ''}
-    <div class="salons">${d.cities.map((c) => salonCard(c, l)).join('')}</div>${faqBlock(faq, l)}${leadForm(l, d)}`;
+  const body = `${pageHead(trail, title)}
+    <div class="contact">
+      <div class="contact-info">
+        ${pageBody(pg, l) ? `<div class="prose">${prose(pageBody(pg, l))}</div>` : ''}
+        <div class="salons salons-list">${d.cities.map((c) => salonCard(c, l)).join('')}</div>
+      </div>
+      ${leadForm(l, d)}
+    </div>${faqBlock(faq, l)}`;
   return layout({ lang: l, path: '/contacts/', d, body, ...pageSeo(pg, l, title, t.desc.contacts),
     ld: [crumbsLd(trail), ...d.cities.map((c) => storeLd(c, l)), ...(faq.length ? [faqLd(faq)] : [])] });
 }
@@ -544,7 +636,7 @@ function pageStatic(l: Lang, d: Data, pg: Row) {
   const faq = faqOf(d, l, pg.id);
   const trail: [string, string][] = [[t.home, U.home(l)], [title, U.page(l, pg.slug)]];
   const text = pageBody(pg, l);
-  const body = `${crumbs(trail)}<h1>${esc(title)}</h1><div class="prose">${prose(text)}</div>${faqBlock(faq, l)}
+  const body = `${pageHead(trail, title)}<div class="prose">${prose(text)}</div>${faqBlock(faq, l)}
     ${pg.slug === 'privacy' ? '' : leadForm(l, d)}`;
   const firstPara = text.replaceAll('{site}', SITE_NAME).replace(/^##.*$/gm, '').replace(/[*[\]]|\(.*?\)/g, '').trim().split(/\n/)[0]?.slice(0, 160) ?? '';
   return layout({ lang: l, path: `/${pg.slug}/`, d, body, ...pageSeo(pg, l, title, firstPara || title),
@@ -570,7 +662,7 @@ function sitemap(d: Data) {
   const paths: [string, string | null][] = [['/', null], ['/catalog/', null]];
   for (const pg of d.pages) paths.push([`/${pg.slug}/`, new Date(pg.updated_at).toISOString().slice(0, 10)]);
   for (const c of d.cats) paths.push([`/catalog/${c.slug}/`, null]);
-  for (const p of d.products) paths.push([`/product/${p.slug}/`, new Date(p.updated_at).toISOString().slice(0, 10)]);
+  for (const p of d.products) paths.push([`/catalog/${p.category_slug}/${p.slug}/`, new Date(p.updated_at).toISOString().slice(0, 10)]);
   for (const c of d.cities) {
     paths.push([`/${c.slug}/`, null]);
     for (const k of d.cats) if (d.products.some((p) => p.category_slug === k.slug && p.city_ids.includes(c.id))) paths.push([`/${c.slug}/${k.slug}/`, null]);
@@ -616,7 +708,7 @@ function llms(d: Data, full: boolean) {
     .filter(Boolean).join('; ');
   const prod = (p: Row) => {
     const cities = d.cities.filter((c) => p.city_ids.includes(c.id)).map((c) => c.name);
-    return `- [${p.name}](${abs(U.product(l, p.slug))}): ${priceText(p, l)}${p.short_description ? `; ${p.short_description}` : ''}; ${cities.length ? `в наличии: ${cities.join(', ')}` : 'под заказ'}`;
+    return `- [${p.name}](${abs(U.product(l, p))}): ${priceText(p, l)}${p.short_description ? `; ${p.short_description}` : ''}; ${[isPre(p, p.city_ids) && preText(p, l).toLowerCase(), cities.length ? `в наличии: ${cities.join(', ')}` : !isPre(p, p.city_ids) && 'под заказ'].filter(Boolean).join('; ')}`;
   };
   return `# ${SITE_NAME}
 
@@ -667,6 +759,32 @@ async function postLead(req: FastifyRequest, reply: FastifyReply) {
   return done();
 }
 
+const reviewHits = new Map<string, number[]>();
+
+async function postReview(req: FastifyRequest, reply: FastifyReply) {
+  const b = (req.body ?? {}) as Record<string, any>;
+  const isForm = !String(req.headers['content-type'] ?? '').includes('json');
+  const lang: Lang = b.lang === 'kk' ? 'kk' : 'ru';
+  const str = (v: unknown, max: number) => (typeof v === 'string' ? v.slice(0, max) : null);
+  const back = async () => {
+    const [prod] = await withUser(null, async (c) =>
+      (await c.query('SELECT slug, category_slug FROM v_catalog_product WHERE slug = $1', [str(b.product, 200)])).rows);
+    return reply.redirect(prod ? `${U.product(lang, prod)}?review=sent#reviews` : U.home(lang), 303);
+  };
+  if (b.website) return isForm ? back() : { ok: true }; // скрытое поле заполняют только боты
+
+  const now = Date.now();
+  const hits = (reviewHits.get(req.ip) ?? []).filter((t) => now - t < 10 * 60_000);
+  if (hits.length >= 3) return reply.code(429).send({ error: lang === 'kk' ? 'Тым көп пікір. Кейінірек қайталаңыз.' : 'Слишком много отзывов. Попробуйте позже.' });
+  hits.push(now);
+  reviewHits.set(req.ip, hits);
+
+  await withUser(null, (c) => c.query('SELECT create_review($1, $2, $3, $4, $5)', [
+    str(b.product, 200), str(b.name, 60), Number.parseInt(String(b.rating), 10) || null, str(b.body, 2000), lang,
+  ]));
+  return isForm ? back() : { ok: true };
+}
+
 // ---------- Регистрация ----------
 export async function registerSite(app: FastifyInstance) {
   // Форма без JavaScript присылает application/x-www-form-urlencoded
@@ -698,11 +816,22 @@ export async function registerSite(app: FastifyInstance) {
       const cat = d.cats.find((c) => c.slug === (req.params as any).cat);
       return cat ? html(reply, pageCatalog(l, d, cat)) : notFound(reply, l);
     });
-    app.get(`${p}/product/:slug/`, async (req, reply) => {
+    // Товар живёт внутри своей категории. Если категорию товара сменили — старый адрес ведёт на новый.
+    app.get(`${p}/catalog/:cat/:slug/`, async (req, reply) => {
+      const { cat, slug } = req.params as any;
       const d = await data();
       const [prod] = await withUser(null, async (c) =>
-        (await c.query('SELECT * FROM v_catalog_product WHERE slug = $1', [(req.params as any).slug])).rows);
-      return prod ? html(reply, pageProduct(l, d, prod)) : notFound(reply, l);
+        (await c.query('SELECT * FROM v_catalog_product WHERE slug = $1', [slug])).rows);
+      if (!prod) return notFound(reply, l);
+      if (prod.category_slug !== cat) return reply.redirect(U.product(l, prod), 301);
+      return html(reply, pageProduct(l, d, prod, (req.query as any)?.review === 'sent'));
+    });
+    // Прежние адреса /product/<товар>/ (ссылки в заявках, закладки) — постоянная переадресация
+    app.get(`${p}/product/`, async (_req, reply) => reply.redirect(U.catalog(l), 301));
+    app.get(`${p}/product/:slug/`, async (req, reply) => {
+      const [prod] = await withUser(null, async (c) =>
+        (await c.query('SELECT slug, category_slug FROM v_catalog_product WHERE slug = $1', [(req.params as any).slug])).rows);
+      return prod ? reply.redirect(U.product(l, prod), 301) : notFound(reply, l);
     });
     app.get(`${p}/delivery/`, async (_req, reply) => html(reply, pageDelivery(l, await data())));
     app.get(`${p}/contacts/`, async (_req, reply) => html(reply, pageContacts(l, await data())));
@@ -726,11 +855,14 @@ export async function registerSite(app: FastifyInstance) {
   }
 
   app.get('/sitemap.xml', async (_req, reply) => reply.type('application/xml; charset=utf-8').header('Cache-Control', 'public, max-age=3600').send(sitemap(await data())));
+  const favicon = readFileSync(`${ASSETS}/favicon.ico`);
+  app.get('/favicon.ico', async (_req, reply) => reply.type('image/x-icon').header('Cache-Control', 'public, max-age=604800').send(favicon));
   app.get('/robots.txt', async (_req, reply) => reply.type('text/plain; charset=utf-8').send(robots()));
   app.get('/llms.txt', async (_req, reply) => reply.type('text/plain; charset=utf-8').header('Cache-Control', 'public, max-age=3600').send(llms(await data(), false)));
   app.get('/llms-full.txt', async (_req, reply) => reply.type('text/plain; charset=utf-8').header('Cache-Control', 'public, max-age=3600').send(llms(await data(), true)));
 
   app.post('/api/leads', postLead);
+  app.post('/api/reviews', postReview);
 
   // Неизвестный адрес: для API — JSON, для сайта — страница 404 на нужном языке
   app.setNotFoundHandler(async (req, reply) => {
