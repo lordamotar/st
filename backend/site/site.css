@@ -75,7 +75,8 @@ a:focus-visible, button:focus-visible, .btn:focus-visible { outline: 2px solid v
   .topbar-in > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .hdr-in { flex-wrap: wrap; gap: 8px 14px; min-height: 64px; padding-top: 10px; }
   .logo { flex: 1; }
-  .nav { order: 5; flex-basis: 100%; justify-content: flex-start; gap: 22px; padding-bottom: 4px; }
+  .nav { order: 5; flex-basis: 100%; justify-content: space-between; gap: 14px; padding-bottom: 4px; }
+  .nav a { font-size: 14px; }
   .nav-cat { display: none; }
 }
 
@@ -374,3 +375,46 @@ main > .crumbs { justify-content: flex-start; padding: 24px 0 8px; }
 .ftr-bottom { border-top: 1px solid #222; padding-top: 20px; padding-bottom: 28px; color: #77726b; }
 main:not(:has(> .lead:last-child)) { padding-bottom: 80px; }
 @media (max-width: 760px) { .ftr-grid { grid-template-columns: 1fr 1fr; } }
+
+/* ---------- Заглушка «технические работы» ---------- */
+.maint {
+  min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 40px 16px; color: #f4f1ec;
+  background: radial-gradient(60% 45% at 50% 0%, rgba(255,223,92,.16), transparent 70%),
+              radial-gradient(40% 35% at 85% 100%, rgba(255,223,92,.07), transparent 70%), #000;
+}
+.maint-in { width: 100%; max-width: 680px; text-align: center; display: flex; flex-direction: column; align-items: center; }
+.maint-logo { width: 96px; height: 96px; border-radius: 20px; border: 1px solid rgba(255,255,255,.12); box-shadow: 0 20px 60px rgba(255,223,92,.12); margin-bottom: 28px; }
+.maint-badge {
+  display: inline-flex; align-items: center; gap: 10px; padding: 8px 16px; border: 1px solid rgba(255,223,92,.35); border-radius: 999px;
+  color: var(--accent); font-size: 13px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; margin-bottom: 22px;
+}
+.maint-badge i { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: maint-pulse 1.6s ease-in-out infinite; }
+.maint h1 { color: #fff; font-size: clamp(32px, 6vw, 56px); margin: 0 0 18px; }
+.maint-text { color: #bdb7ae; font-size: 18px; line-height: 1.65; max-width: 540px; margin: 0 0 32px; }
+.maint-bar { width: 180px; height: 3px; border-radius: 3px; background: rgba(255,255,255,.1); overflow: hidden; margin-bottom: 44px; }
+.maint-bar span { display: block; width: 40%; height: 100%; border-radius: 3px; background: var(--accent); animation: maint-slide 1.8s ease-in-out infinite; }
+.maint-call { color: #8a8580; font-size: 13px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; margin: 0 0 16px; }
+.maint-salons { width: 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 230px)); justify-content: center; gap: 12px; margin-bottom: 40px; }
+.maint-salon {
+  display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 18px 14px;
+  border: 1px solid rgba(255,255,255,.1); border-radius: 14px; background: rgba(255,255,255,.03);
+}
+.maint-salon span { color: #fff; font-weight: 700; }
+.maint-phone { color: var(--accent); font-weight: 600; text-decoration: none; white-space: nowrap; }
+.maint-phone:hover { text-decoration: underline; }
+.maint-wa { color: #8a8580; font-size: 14px; }
+.maint-wa:hover { color: #fff; }
+.maint-foot { display: flex; gap: 20px; color: #6f6a64; font-size: 14px; }
+.maint-foot a { color: #bdb7ae; }
+@keyframes maint-pulse { 50% { opacity: .3; transform: scale(.8); } }
+@keyframes maint-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(250%); } }
+@media (prefers-reduced-motion: reduce) { .maint-badge i, .maint-bar span { animation: none; } }
+
+/* ---------- Страница 404 ---------- */
+.nf { text-align: center; padding: 64px 0 24px; display: flex; flex-direction: column; align-items: center; }
+.nf-code {
+  font-size: clamp(110px, 22vw, 220px); font-weight: 800; line-height: .9; letter-spacing: -.06em; color: var(--ink); margin-bottom: 18px;
+}
+.nf-code span { color: var(--accent-2); }
+.nf .lead-text { margin: 0 0 28px; }
+.nf-actions { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; margin-bottom: 32px; }

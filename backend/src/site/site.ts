@@ -26,7 +26,7 @@ const ICON = `/assets/icon.png?v=${ver('icon.png')}`;
 
 // ---------- Данные ----------
 type Row = Record<string, any>;
-type Data = { cities: Row[]; cats: Row[]; products: Row[]; refs: Row[]; pages: Row[]; faq: Row[]; reviews: Row[]; slides: Row[] };
+type Data = { cities: Row[]; cats: Row[]; products: Row[]; refs: Row[]; pages: Row[]; faq: Row[]; reviews: Row[]; slides: Row[]; settings: Row };
 
 // Каталог маленький и меняется редко: держим в памяти 30 секунд, чтобы не ходить в базу на каждый запрос
 let cache: { at: number; data: Data } | null = null;
@@ -44,10 +44,13 @@ async function data(): Promise<Data> {
     faq: (await c.query('SELECT * FROM v_site_faq ORDER BY sort_order, id')).rows,
     reviews: (await c.query('SELECT * FROM v_site_reviews ORDER BY created_at DESC, id DESC')).rows,
     slides: (await c.query('SELECT * FROM v_site_slides ORDER BY sort_order, id')).rows,
+    settings: (await c.query('SELECT * FROM v_site_settings')).rows[0] ?? {},
   }));
   cache = { at: Date.now(), data: d };
   return d;
 }
+// Заглушку и GTM включают из CRM — сайт должен увидеть это сразу, а не через 30 секунд
+export const resetSiteCache = () => { cache = null; };
 
 // ---------- Помощники ----------
 const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
@@ -142,8 +145,12 @@ type Page = {
   ld?: object[]; noindex?: boolean; image?: string | null; ogType?: string; preload?: string | null;
 };
 
-function analytics() {
+const GTM_RE = /^GTM-[A-Z0-9]{4,12}$/;
+function analytics(gtm?: string | null) {
   let s = '';
+  if (gtm && GTM_RE.test(gtm)) {
+    s += `<script>(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src='https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);})(window,document,'script','dataLayer','${gtm}');</script>`;
+  }
   if (YANDEX_METRIKA_ID) {
     s += `<script>(function(m,e,t,r,i,k,a){m[i]=m[i]||function(){(m[i].a=m[i].a||[]).push(arguments)};m[i].l=1*new Date();k=e.createElement(t),a=e.getElementsByTagName(t)[0],k.async=1,k.src=r,a.parentNode.insertBefore(k,a)})(window,document,"script","https://mc.yandex.ru/metrika/tag.js","ym");ym(${Number(YANDEX_METRIKA_ID)},"init",{clickmap:true,trackLinks:true,accurateTrackBounce:true,webvisor:true});window.YM_ID=${Number(YANDEX_METRIKA_ID)};</script>`;
   }
@@ -152,6 +159,10 @@ function analytics() {
   }
   return s;
 }
+
+const gtmNoscript = (gtm?: string | null) => (gtm && GTM_RE.test(gtm)
+  ? `<noscript><iframe src="https://www.googletagmanager.com/ns.html?id=${gtm}" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>`
+  : '');
 
 function header(l: Lang, path: string, d: Data) {
   const t = T[l];
@@ -216,9 +227,10 @@ ${p.preload ? `<link rel="preload" as="image" href="${esc(p.preload)}" fetchprio
 <link rel="stylesheet" href="${CSS}">
 <link rel="alternate" type="text/plain" href="/llms.txt" title="llms.txt">
 <script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@graph': ld }).replace(/</g, '\\u003c')}</script>
-${analytics()}
+${analytics(p.d.settings.gtm_id)}
 </head>
 <body>
+${gtmNoscript(p.d.settings.gtm_id)}
 ${header(p.lang, p.path, p.d)}
 <main class="wrap">${p.body}</main>
 ${footer(p.lang, p.d)}
@@ -734,9 +746,54 @@ function pageThanks(l: Lang, d: Data) {
 function page404(l: Lang, d: Data) {
   const t = T[l];
   return layout({ lang: l, path: '/404/', d, noindex: true, title: `${t.notFound} | ${SITE_NAME}`, desc: t.notFoundText,
-    body: `<section class="center"><h1>${t.notFound}</h1><p class="lead-text">${t.notFoundText}</p>
-      <p><a class="btn btn-primary" href="${U.catalog(l)}">${t.toCatalog}</a></p></section>
-      <section><h2>${t.popular}</h2>${grid(d.products.slice(0, 4), l, d)}</section>` });
+    body: `<section class="nf">
+      <div class="nf-code" aria-hidden="true">4<span>0</span>4</div>
+      <h1>${t.notFound}</h1>
+      <p class="lead-text">${t.notFoundText}</p>
+      <div class="nf-actions"><a class="btn btn-primary" href="${U.catalog(l)}">${t.toCatalog}</a>
+        <a class="btn" href="${U.home(l)}">${t.toHome}</a></div>
+      ${d.cats.length ? `<div class="chips">${d.cats.map((c) => `<a class="chip" href="${U.cat(l, c.slug)}">${esc(catName(c, l))}</a>`).join('')}</div>` : ''}
+    </section>
+    ${d.products.length ? `<section><h2>${t.popular}</h2>${grid(d.products.slice(0, 4), l, d)}</section>` : ''}` });
+}
+
+// Заглушка «технические работы»: отдельная страница без меню и каталога — ссылки всё равно вели бы на неё же
+function pageMaintenance(l: Lang, d: Data) {
+  const t = T[l];
+  const salons = d.cities.filter((c) => c.phone).map((c) => `<div class="maint-salon">
+      <span>${esc(cityName(c, l))}</span>
+      <a class="maint-phone" href="${phoneHref(c.phone)}">${phoneText(c.phone)}</a>
+      ${c.whatsapp ? `<a class="maint-wa" href="${waHref(c.whatsapp)}" rel="noopener" target="_blank">WhatsApp</a>` : ''}
+    </div>`).join('');
+  return `<!doctype html>
+<html lang="${t.htmlLang}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>${esc(t.maintenance)} | ${esc(SITE_NAME)}</title>
+<meta name="theme-color" content="#000000">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="stylesheet" href="${CSS}">
+${analytics(d.settings.gtm_id)}
+</head>
+<body class="maint">
+${gtmNoscript(d.settings.gtm_id)}
+<main class="maint-in">
+  <img class="maint-logo" src="${LOGO}" alt="${esc(SITE_NAME)}" width="96" height="96">
+  <span class="maint-badge"><i></i>${t.maintenanceBadge}</span>
+  <h1>${esc(t.maintenance)}</h1>
+  <p class="maint-text">${esc(t.maintenanceText)}</p>
+  <div class="maint-bar" aria-hidden="true"><span></span></div>
+  ${salons ? `<p class="maint-call">${t.maintenanceCall}</p><div class="maint-salons">${salons}</div>` : ''}
+  <footer class="maint-foot"><span>© ${new Date().getFullYear()} ${esc(SITE_NAME)}</span>
+    <a href="${l === 'kk' ? '/' : '/kk/'}" lang="${T[t.other].htmlLang}">${t.switchLabel}</a></footer>
+</main>
+</body>
+</html>`;
 }
 
 // ---------- Файлы для роботов ----------
@@ -879,6 +936,18 @@ export async function registerSite(app: FastifyInstance) {
     const [path, query] = req.url.split('?');
     if (path.endsWith('/') || /\.[a-z0-9]+$/i.test(path) || /^\/(api|media|assets|health)(\/|$)/.test(path)) return;
     return reply.redirect(path + '/' + (query ? '?' + query : ''), 301);
+  });
+
+  // Заглушка: все страницы сайта отвечают 503 (поисковики поймут, что это временно). CRM, API, картинки и файлы роботов работают.
+  app.addHook('onRequest', async (req, reply) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return;
+    const path = req.url.split('?')[0];
+    if (/^\/(api|media|assets|crm|health)(\/|$)/.test(path) || /\.[a-z0-9]+$/i.test(path)) return;
+    const d = await data();
+    if (!d.settings.maintenance) return;
+    return reply.code(503).header('Content-Type', 'text/html; charset=utf-8').header('Retry-After', '3600')
+      .header('Cache-Control', 'no-store').header('X-Content-Type-Options', 'nosniff')
+      .send(pageMaintenance(path === '/kk' || path.startsWith('/kk/') ? 'kk' : 'ru', d));
   });
 
   const html = (reply: FastifyReply, body: string, code = 200) => reply.code(code)

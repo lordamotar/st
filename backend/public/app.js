@@ -2461,7 +2461,7 @@ async function pageBranches() {
 }
 
 // ================= Сайт: страницы, вопросы-ответы, тексты категорий =================
-let siteKind = 'slides';
+let siteKind = 'general';
 const PAGE_FIELDS = [
   ['title', 'Заголовок', ''], ['title_kk', 'Тақырып (каз.)', ''], ['slug', 'Адрес страницы', 'o-nas'], ['sort_order', 'Порядок в подвале', '100', 'num'],
   ['published', 'Опубликована', '', 'check'], ['in_footer', 'Ссылка в подвале сайта', '', 'check'],
@@ -2480,7 +2480,7 @@ const SLIDE_FIELDS = [
   ['button_text', 'Надпись на кнопке', 'Смотреть'], ['button_text_kk', 'Батырма (каз.)', 'Қарау'],
   ['link', 'Ссылка кнопки', '/catalog/stulya/ или https://…'], ['sort_order', 'Порядок', '0', 'num'], ['published', 'Показывать на сайте', '', 'check'],
 ];
-const SITE_TABS = [['slides', 'Слайдер'], ['pages', 'Страницы'], ['faq', 'Вопросы и ответы'], ['categories', 'Тексты категорий']];
+const SITE_TABS = [['general', 'Общие'], ['slides', 'Слайдер'], ['pages', 'Страницы'], ['faq', 'Вопросы и ответы'], ['categories', 'Тексты категорий']];
 // Фото или видео слайда: превью и загрузка (файл уходит сразу, остальные поля — кнопкой «Сохранить»)
 const slideMedia = (r) => `<div class="slide-media-box">
   <div class="slide-preview">${r.media_type === 'video' ? `<video src="${esc(r.media_url)}" muted loop autoplay playsinline></video>`
@@ -2492,7 +2492,42 @@ const slideMedia = (r) => `<div class="slide-media-box">
     <span class="muted">Фото JPG/PNG/WebP до 10 МБ (лучше горизонтальное, от 1920 px). Видео MP4/WebM до 50 МБ, 10–30 секунд, без звука.</span>
   </div></div>`;
 
+// Общие настройки сайта: заглушка «технические работы» и Google Tag Manager
+async function pageSiteGeneral() {
+  const s = await api('/site-settings');
+  main.innerHTML = `
+    <div class="header"><h1>🌐 Сайт</h1>
+      <div class="header-right"><a class="btn btn-sm" href="/" target="_blank" rel="noopener">Открыть сайт ↗</a>
+        <div class="tabs">${SITE_TABS.map(([k, t]) => `<button class="tab ${k === siteKind ? 'active' : ''}" data-skind="${k}">${t}</button>`).join('')}</div></div></div>
+    <div class="site-card">
+      <h3>🚧 Заглушка сайта ${s.maintenance ? badgeOf('Включена', 'red') : badgeOf('Выключена', 'gray')}</h3>
+      <div class="perm-checks"><label><input type="checkbox" id="maint" ${s.maintenance ? 'checked' : ''}> <b>Показывать «Ведутся технические работы»</b>
+        <span class="muted">все страницы сайта покажут извинение и телефоны салонов. Поисковики поймут, что это временно (код 503). CRM работает как обычно.</span></label></div>
+    </div>
+    <form id="gtm" class="site-card" autocomplete="off">
+      <h3>📈 Аналитика — Google Tag Manager</h3>
+      <label class="field"><span>ID контейнера ${s.gtm_id ? `(подключён: <code>${esc(s.gtm_id)}</code>)` : ''}</span>
+        <textarea name="gtm_id" rows="3" placeholder="GTM-XXXXXXX — или вставьте весь код установки из Google Tag Manager">${esc(s.gtm_id ?? '')}</textarea></label>
+      <p class="muted">Можно вставить только ID (виден в GTM вверху, рядом с названием контейнера) или весь код, который GTM показывает при установке, — программа сама возьмёт из него ID
+        и поставит оба фрагмента (в &lt;head&gt; и после &lt;body&gt;) на все страницы. Google Analytics, Яндекс Метрику и пиксели подключайте уже внутри GTM. Пустое поле — GTM отключён.</p>
+      <p class="error"></p>
+      <button type="submit" class="btn btn-primary btn-sm">💾 Сохранить</button>
+    </form>`;
+  $$('[data-skind]').forEach((b) => b.addEventListener('click', () => { siteKind = b.dataset.skind; pageSite().catch((x) => showError(x)); }));
+  $('#maint').addEventListener('change', async (e) => {
+    const on = e.target.checked;
+    if (on && !confirm('Включить заглушку? Покупатели не увидят сайт, пока вы её не выключите.')) { e.target.checked = false; return; }
+    try { await api('/site-settings', { maintenance: on }); toast(on ? 'Заглушка включена' : 'Сайт снова открыт', 'success'); await pageSiteGeneral(); } catch (x) { e.target.checked = !on; showError(x); }
+  });
+  $('#gtm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try { await api('/site-settings', { gtm_id: f.gtm_id.value.trim() || null }); toast('Сохранено', 'success'); await pageSiteGeneral(); } catch (x) { showError(x, $('.error', f)); }
+  });
+}
+
 async function pageSite() {
+  if (siteKind === 'general') return pageSiteGeneral();
   const rows = await api('/site-info/' + siteKind);
   if (siteKind === 'faq') sitePages = await api('/site-info/pages');
   const reload = () => pageSite();

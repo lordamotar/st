@@ -10,7 +10,7 @@ import { pipeline } from 'node:stream/promises';
 import { join } from 'node:path';
 import sharp from 'sharp';
 import { withUser } from './db.ts';
-import { registerSite } from './site/site.ts';
+import { registerSite, resetSiteCache } from './site/site.ts';
 import { findChats, sendTelegram, startSecurityAlerts, tgStatus } from './security.ts';
 
 // Права доступа здесь не дублируются: их проверяет база (RLS и функции в db/init).
@@ -1089,6 +1089,35 @@ app.post('/api/site-info/:kind/:id/delete', async (req) => {
 });
 
 // ---------- Фото или видео слайда (право «Сайт» — проверяет база) ----------
+// Общие настройки сайта: заглушка и Google Tag Manager. Менять может право «Сайт» (проверяет база).
+app.get('/api/site-settings', async (req) => (await q(req, 'SELECT maintenance, gtm_id, updated_at FROM site_settings'))[0]);
+app.post('/api/site-settings', {
+  schema: { body: { type: 'object', additionalProperties: false, properties: {
+    maintenance: { type: 'boolean' }, gtm_id: { type: ['string', 'null'], maxLength: 5000 },
+  } } },
+}, async (req) => {
+  const b = req.body as any;
+  const sets: string[] = [];
+  const vals: unknown[] = [];
+  const set = (col: string, v: unknown) => { vals.push(v); sets.push(`${col} = $${vals.length}`); };
+  if ('maintenance' in b) set('maintenance', b.maintenance);
+  // Можно вставить и ID, и весь код из GTM — берём из него ID контейнера
+  if ('gtm_id' in b) {
+    const raw = b.gtm_id?.trim() || null;
+    const id = raw?.match(/GTM-[A-Z0-9]{4,12}/i)?.[0].toUpperCase();
+    if (raw && !id) throw httpError(400, 'Не нашли ID контейнера. Он выглядит так: GTM-XXXXXXX — или вставьте код целиком из Google Tag Manager');
+    set('gtm_id', id ?? null);
+  }
+  if (!sets.length) return { ok: true };
+  const rows = await q(req, `UPDATE site_settings SET ${sets.join(', ')} RETURNING id`, vals).catch((e) => {
+    if (e.code === '23514') throw httpError(400, 'ID контейнера выглядит так: GTM-XXXXXXX (его показывает Google Tag Manager)');
+    throw e;
+  });
+  if (!rows.length) throw httpError(403, 'Менять настройки сайта может руководитель или сотрудник с правом «Сайт»');
+  resetSiteCache();
+  return { ok: true };
+});
+
 // Фото → WebP до 2400 px. Видео — MP4/WebM до 50 МБ: проверяем начало файла, а не только то, что прислал браузер.
 const VIDEO_MAX = 50 * 1024 * 1024;
 const isVideoHead = (b: Buffer) => b.subarray(4, 8).toString('latin1') === 'ftyp' // MP4
