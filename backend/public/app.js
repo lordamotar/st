@@ -321,9 +321,133 @@ function route() {
   renderNav(key);
   refreshLeadCount();
   main.innerHTML = '<p class="empty">Загрузка…</p>';
-  PAGES[key].render().catch((x) => showError(x, main));
+  PAGES[key].render().then(() => {
+    // Подсказки раздела — сами при первом входе, если не открыто окно (например, черновик заказа)
+    if (curPage === key && !$('#modal-bg').classList.contains('open')) autoTour(key);
+  }, (x) => showError(x, main));
 }
 window.addEventListener('hashchange', route);
+
+// ================= Обучение =================
+// Подсказки по шагам: [элемент или null, заголовок, текст]. Шаги, чьих элементов нет на экране, пропускаются
+// (нет прав, пустой список, телефон). Текст без тегов — его переводит i18n.js по словарю.
+// shortcut: пройденное помним в браузере — на новом устройстве подсказки покажутся снова; руководитель не видит, кто прошёл.
+const TOURS = {
+  orders: [
+    [null, 'Добро пожаловать!', 'Короткое обучение покажет, что где нажимать. Листайте кнопкой «Далее», пропустить можно в любой момент.'],
+    ['#nav', 'Меню разделов', 'Слева все разделы: заказы, заявки с сайта, клиенты, товары и склад. В каждом разделе при первом входе тоже будут подсказки.'],
+    ['#burger', 'Меню', 'Кнопка «Меню» открывает список разделов: заказы, заявки с сайта, клиенты, товары и склад.'],
+    ['#new', 'Новый заказ', 'Здесь оформляется продажа: товары, покупатель, оплата и доставка — по шагам. При первом открытии окна заказа появятся свои подсказки.'],
+    ['.stats-tabs-row', 'Вкладки и итоги', 'Вкладки показывают все заказы или только сегодняшние. Рядом — итоги за выбранный период.'],
+    ['.filters', 'Поиск и фильтры', 'Найдите заказ по телефону, имени покупателя или номеру. Сузьте список по статусу, источнику и периоду. «Сбросить» вернёт всё как было.'],
+    ['#tbody tr', 'Заказ', 'Нажмите на строку, чтобы открыть заказ со всеми подробностями.'],
+    ['#who-btn', 'Ваш профиль', 'Здесь можно поменять имя, телефон и пароль.'],
+    ['.side [data-lang-toggle]', 'Язык', 'Переключает программу на казахский язык и обратно.'],
+    ['.tour-btn', 'Обучение', 'Забыли, что где? Нажмите «Обучение» — подсказки по разделу покажутся снова.'],
+  ],
+  order_new: [
+    ['.wizard-steps', 'Три шага', 'Заказ оформляется в три шага: товары, покупатель, параметры. Черновик сохраняется сам — если закрыть окно, заказ можно будет продолжить.'],
+    ['#w-city', 'Город продажи', 'Склад, с которого продаёте. Остатки в каталоге показываются по этому городу.'],
+    ['#w-catalog', 'Подбор товара', 'Откройте каталог, найдите товар по названию, цвету или артикулу и нажмите «+ В заказ». Там же видно, сколько штук есть на складе.'],
+    ['#w-items', 'Состав заказа', 'Выбранные товары появятся здесь. Цену и количество можно поменять прямо в таблице. Заказ с большой скидкой уйдёт на подтверждение руководителю.'],
+    ['#w-next', 'Дальше', 'Шаг 2 — покупатель: введите телефон, и если клиент уже есть, программа его найдёт. Укажите, откуда он пришёл. Шаг 3 — оплата, доставка и комментарий, затем «Оформить заказ».'],
+  ],
+  leads: [
+    [null, 'Заявки с сайта', 'Сюда приходят заявки покупателей с сайта: имя, телефон, товар и комментарий. Новые выделены цветом, их число видно в меню.'],
+    ['.header-right .tabs', 'Вкладки', '«Открытые» — заявки, которые ещё ждут ответа. Обработанные и отказы — в соседних вкладках.'],
+    ['.l-status', 'Статус заявки', 'Взяли заявку — смените статус и нажмите 💾. В заявке запишется ответственный.'],
+    ['.l-comment', 'Заметка', 'Короткая пометка для себя, например «перезвонить в 19:00». Сохраняется кнопкой 💾 в той же строке.'],
+    ['[data-lorder]', 'Заказ из заявки', 'Кнопка «Заказ» откроет окно заказа с покупателем и товаром из заявки. После оформления заявка сама станет обработанной.'],
+  ],
+  clients: [
+    [null, 'Клиенты', 'Клиент появляется сам, когда вы оформляете ему заказ. Здесь все ваши покупатели и сумма их покупок.'],
+    ['#cl-search', 'Поиск клиента', 'Ищите по имени или хотя бы трём цифрам телефона.'],
+    ['#cl-sort', 'Сортировка', 'Сначала недавние покупки, самые крупные покупатели или по алфавиту.'],
+    ['#cl-table tr[data-id]', 'Карточка клиента', 'Нажмите на клиента: откроются его данные, все покупки и кнопка нового заказа для него.'],
+  ],
+  products: [
+    ['#p-search', 'Поиск товара', 'Ищите по названию. Рядом фильтры по категории и статусу: на сайте, скрыт или снят с продажи.'],
+    ['#p-new', 'Новый товар', 'Добавьте карточку: название, цена, описание, фото и варианты (цвета).'],
+    ['#p-table tr[data-id]', 'Карточка товара', 'Нажмите на товар: цена, варианты, фото и описание для сайта. В колонке «Остаток» — сколько штук на складах.'],
+  ],
+  stock: [
+    [null, 'Склад', 'Здесь видно, сколько каждого товара есть в каждом городе.'],
+    ['#s-search', 'Поиск', 'Найдите товар по названию или артикулу. «Только в наличии» скроет то, чего нет.'],
+    ['#s-city', 'Город', 'Покажет наличие в выбранном городе.'],
+    ['#s-table', 'Остатки', 'Зелёное число — товар есть, серый ноль — нет. «В пути» — заказано у поставщика и ещё едет: наведите, чтобы увидеть куда и когда.'],
+    ['[data-op="writeoff"]', 'Складские операции', 'Списание, перемещение между городами и инвентаризация.'],
+    ['[data-view="moves"]', 'Движения', 'История склада: продажи, приходы, перемещения и списания — с датой и сотрудником.'],
+  ],
+};
+const toursKey = () => `st-tours-${me?.id}`;
+const toursDone = () => { try { return JSON.parse(localStorage.getItem(toursKey())) ?? []; } catch { return []; } };
+const markTour = (k) => { try { localStorage.setItem(toursKey(), JSON.stringify([...new Set([...toursDone(), k])])); } catch { /* без памяти — покажется снова */ } };
+const autoTour = (k) => { if (TOURS[k] && !toursDone().includes(k)) runTour(k); };
+const onScreen = (el) => {
+  const r = el?.getBoundingClientRect();
+  return !!r && r.width > 0 && r.height > 0 && r.right > 0 && r.left < innerWidth;
+};
+const tourBtn = (k) => `<button type="button" class="btn btn-sm tour-btn" data-tour="${k}" title="Подсказки: что где нажимать">🔔 <span>Обучение</span></button>`;
+
+function runTour(key) {
+  const steps = TOURS[key].filter(([sel]) => !sel || onScreen($(sel)));
+  if (!steps.length) return;
+  $('#tour')?.remove();
+  const box = document.createElement('div');
+  box.id = 'tour';
+  box.innerHTML = '<div class="tour-hole"></div><div class="tour-pop" role="dialog" aria-modal="true"></div>';
+  document.body.append(box);
+  const hole = $('.tour-hole', box);
+  const pop = $('.tour-pop', box);
+  let i = 0;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(v, hi));
+  const place = () => {
+    const el = steps[i][0] && $(steps[i][0]);
+    box.classList.toggle('tour-dim', !el);
+    hole.hidden = !el;
+    const pw = pop.offsetWidth; const ph = pop.offsetHeight;
+    if (!el) { pop.style.left = (innerWidth - pw) / 2 + 'px'; pop.style.top = (innerHeight - ph) / 2 + 'px'; return; }
+    const r = el.getBoundingClientRect();
+    Object.assign(hole.style, { left: r.left - 6 + 'px', top: r.top - 6 + 'px', width: r.width + 12 + 'px', height: r.height + 12 + 'px' });
+    // Под элементом, над ним, справа — или внизу экрана, если элемент огромный
+    let left = r.left; let top;
+    if (r.bottom + 18 + ph < innerHeight) top = r.bottom + 18;
+    else if (r.top - 18 - ph > 0) top = r.top - 18 - ph;
+    else if (r.right + 18 + pw < innerWidth) { left = r.right + 18; top = r.top; } else top = innerHeight - ph - 12;
+    pop.style.left = clamp(left, 12, innerWidth - pw - 12) + 'px';
+    pop.style.top = clamp(top, 12, innerHeight - ph - 12) + 'px';
+  };
+  const show = () => {
+    const [sel, title, text] = steps[i];
+    if (sel) $(sel).scrollIntoView({ block: 'nearest' });
+    const last = i === steps.length - 1;
+    pop.innerHTML = `<div class="tour-count">Шаг ${i + 1} из ${steps.length}</div><h3>${title}</h3><p>${text}</p>
+      <div class="tour-btns">${last ? '' : '<button type="button" class="btn btn-sm" data-t="skip">Пропустить</button>'}
+        ${i ? '<button type="button" class="btn btn-sm" data-t="prev">← Назад</button>' : ''}
+        <button type="button" class="btn btn-sm btn-primary" data-t="next">${last ? 'Готово' : 'Далее →'}</button></div>`;
+    $('[data-t="next"]', pop).focus();
+    requestAnimationFrame(place); // после перевода текста — размер окна уже итоговый
+  };
+  const close = () => { markTour(key); box.remove(); removeEventListener('resize', place); document.removeEventListener('keydown', onKey, true); };
+  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  box.addEventListener('click', (e) => {
+    const t = e.target.closest('[data-t]')?.dataset.t;
+    if (t === 'skip' || (t === 'next' && i === steps.length - 1)) close();
+    else if (t === 'next') { i++; show(); } else if (t === 'prev') { i--; show(); }
+  });
+  addEventListener('resize', place);
+  document.addEventListener('keydown', onKey, true);
+  show();
+}
+// Кнопка «Обучение» в шапке раздела: шапку перерисовывают сами разделы, поэтому возвращаем кнопку после каждой перерисовки
+new MutationObserver(() => {
+  const h = main.querySelector(':scope > .header');
+  if (h && TOURS[curPage] && !$('.tour-btn', h)) h.insertAdjacentHTML('beforeend', tourBtn(curPage));
+}).observe(main, { childList: true });
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('.tour-btn');
+  if (b) runTour(b.dataset.tour);
+});
 
 // Свёрнутое меню запоминается в браузере
 try { if (localStorage.getItem('st-side') === 'collapsed') $('#app').classList.add('collapsed'); } catch { /* без памяти */ }
@@ -859,6 +983,8 @@ async function openCreate(client = null, draft = null, lead = null) {
   const startCity = draft?.fields.city_id ?? (lead?.city_id ? String(lead.city_id) : null);
   if (startCity && cityField && [...cityField.options].some((o) => o.value === startCity)) cityField.value = startCity;
   await loadCity().catch((x) => showError(x, err));
+  $('.modal-header h2', m).insertAdjacentHTML('afterend', tourBtn('order_new'));
+  autoTour('order_new');
   if (draft) {
     W.items = draft.items;
     renderItems();
@@ -1180,7 +1306,7 @@ async function pageProducts() {
   $('#p-category').addEventListener('change', (e) => { P.category = e.target.value; render(); });
   $('#p-status').addEventListener('change', (e) => { P.status = e.target.value; render(); });
   $('#p-new')?.addEventListener('click', () => openProduct(null));
-  $('#p-cat').addEventListener('click', openCategory);
+  $('#p-cat')?.addEventListener('click', openCategory);
   reloadProducts = () => { if (location.hash === '#products') route(); };
   render();
 }
