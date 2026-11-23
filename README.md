@@ -44,6 +44,8 @@ docker compose up -d
 - `db/init/19_purchases.sql`: закупки — поставщики, приходы-накладные с раскладкой по городам, оплаты и долг поставщикам.
 - `db/init/20_audit.sql`: журнал действий сотрудников — все разделы, входы и неудачные попытки входа.
 - `db/init/21_security.sql`: раздел «Безопасность» — настройки и сигналы для оповещений в Telegram.
+- `db/init/22_site_settings.sql`: заглушка сайта и Google Tag Manager (раздел «🌐 Сайт → Общие»).
+- `db/init/23_admin_role.sql`: роль «Администратор» — те же права, что у руководителя.
 - `backend/`: сервер (`src/`), интерфейс для сотрудников (`public/`), сайт (`src/site/` — страницы, `site/` — стили и скрипт).
 - `.gitignore`: что не попадает в GitHub (пароли `.env`, бэкапы, фото, `node_modules`).
 - `db/examples.sql`: примеры запросов, как с базой будет работать бэкенд.
@@ -86,7 +88,7 @@ COMMIT;
 ## Программа для сотрудников (вход по логину)
 
 1. Установите Node.js 24 или новее. В `.env` заполните `PORT` и `SESSION_SECRET` (см. `.env.example`).
-2. База, созданная до появления `db/init/06_auth.sql` … `21_security.sql`, сама их не выполнит. Выполните один раз каждый, по порядку:
+2. База, созданная до появления `db/init/06_auth.sql` … `23_admin_role.sql`, сама их не выполнит. Выполните один раз каждый, по порядку:
    ```
    docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/06_auth.sql
    docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/07_catalog.sql
@@ -104,6 +106,8 @@ COMMIT;
    docker compose exec -T db sh -c 'psql -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/19_purchases.sql
    docker compose exec -T db sh -c 'psql -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/20_audit.sql
    docker compose exec -T db sh -c 'psql -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/21_security.sql
+   docker compose exec -T db sh -c 'psql -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/22_site_settings.sql
+   docker compose exec -T db sh -c 'psql -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/23_admin_role.sql
    ```
 3. Вход руководителя задайте в `.env`: `OWNER_LOGIN` и `OWNER_PASSWORD` (от 8 символов). При запуске сервер создаст этот вход,
    если у руководителя ещё нет логина. Потом пароль меняется на странице «Сотрудники», `.env` его уже не перезапишет.

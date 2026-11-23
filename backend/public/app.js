@@ -20,7 +20,9 @@ const clientName = (r) => [r.client_first_name, r.client_last_name].filter(Boole
 
 let me = null;
 let dicts = null;
-const isOwner = () => me?.role === 'owner';
+// Администратор — те же права, что у руководителя (в базе так же: is_owner = «не менеджер»)
+const isOwner = () => !!me && me.role !== 'manager';
+const ROLE = { owner: 'Руководитель', admin: 'Администратор', manager: 'Менеджер' };
 // Права по блокам (выдаёт руководитель в «Сотрудники → ⚙️ Доступы»); у руководителя есть все. Проверяет и база.
 const PERMS = {
   products: ['Товары', 'карточки, фото, цены, категории'],
@@ -209,7 +211,7 @@ async function start() {
 }
 const renderWho = () => {
   $('#who').innerHTML = `<button type="button" class="who-btn" id="who-btn" title="Мой профиль: имя, телефон, пароль">
-    ${isOwner() ? 'Руководитель' : 'Менеджер'}:<br><strong>${esc(me.full_name)}</strong>${me.city ? ' · ' + esc(me.city) : ''}<span class="who-edit">⚙️ Профиль</span></button>`;
+    ${ROLE[me.role]}:<br><strong>${esc(me.full_name)}</strong>${me.city ? ' · ' + esc(me.city) : ''}<span class="who-edit">⚙️ Профиль</span></button>`;
   $('#who-btn').addEventListener('click', openProfile);
 };
 
@@ -2155,7 +2157,7 @@ async function renderSecOverview(el) {
     <h2 class="sec-h">🔑 Последние входы</h2>
     ${table([
       { t: 'Когда', v: (l) => new Date(l.at).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' }) },
-      { t: 'Сотрудник', v: (l) => `${esc(l.full_name ?? '—')}${l.role === 'owner' ? ' <span class="muted">(руководитель)</span>' : ''}` },
+      { t: 'Сотрудник', v: (l) => `${esc(l.full_name ?? '—')}${l.role && l.role !== 'manager' ? ` <span class="muted">(${ROLE[l.role].toLowerCase()})</span>` : ''}` },
       { t: 'Адрес', v: (l) => `<code>${esc(l.ip ?? '—')}</code>` }, { t: 'Устройство', v: (l) => esc(uaShort(l.ua)) },
     ], o.logins)}`;
   $('[data-go-tg]', el)?.addEventListener('click', (e) => { e.preventDefault(); secTab = 'telegram'; pageSecurity().catch((x) => showError(x)); });
@@ -2235,7 +2237,7 @@ const permFields = (u) => `
     <div class="perm-checks">${Object.entries(PERMS).map(([k, [t, hint]]) => `<label title="${esc(hint)}"><input type="checkbox" name="perms" value="${k}"
       ${u.perms?.includes(k) ? 'checked' : ''}> <b>${t}</b><span class="muted">${hint}</span></label>`).join('')}</div></div>`;
 const readPerms = (m) => $$('[name=perms]:checked', m).map((cb) => cb.value);
-const permsText = (u) => (u.role === 'owner' ? 'все' : u.perms?.length ? u.perms.map((k) => PERMS[k][0]).join(', ') : '<span class="muted">только продажи</span>');
+const permsText = (u) => (u.role !== 'manager' ? 'все' : u.perms?.length ? u.perms.map((k) => PERMS[k][0]).join(', ') : '<span class="muted">только продажи</span>');
 const scopeFields = (u) => `
   <label class="field scope-field"><span>Видит заказы</span><select name="orders_scope">
     ${Object.entries(SCOPES.orders).map(([k, t]) => `<option value="${k}" ${u.orders_scope === k ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
@@ -2262,11 +2264,11 @@ async function pageUsers() {
       <div class="header-right"><button class="btn btn-primary btn-sm" id="u-add">➕ Добавить сотрудника</button></div></div>
     <div class="table-wrap">${table([
       { t: 'Имя', v: (u) => `<b>${esc(u.full_name)}</b>` },
-      { t: 'Роль', v: (u) => (u.role === 'owner' ? '<span class="badge badge-blue">Руководитель</span>' : '<span class="badge badge-gray">Менеджер</span>') },
+      { t: 'Роль', v: (u) => `<span class="badge ${u.role === 'manager' ? 'badge-gray' : 'badge-blue'}">${ROLE[u.role]}</span>` },
       { t: 'Город', v: (u) => esc(u.city ?? 'все города') }, { t: 'Телефон', v: (u) => esc(u.phone) },
       { t: 'Логин', v: (u) => (u.login ? esc(u.login) : '<span class="muted">нет входа</span>') },
-      { t: 'Видит заказы', v: (u) => (u.role === 'owner' ? 'все' : esc(SCOPES.orders[u.orders_scope])) },
-      { t: 'Видит остатки', v: (u) => (u.role === 'owner' ? 'все' : esc(stockCitiesText(u))) },
+      { t: 'Видит заказы', v: (u) => (u.role !== 'manager' ? 'все' : esc(SCOPES.orders[u.orders_scope])) },
+      { t: 'Видит остатки', v: (u) => (u.role !== 'manager' ? 'все' : esc(stockCitiesText(u))) },
       { t: 'Права', v: (u) => permsText(u) },
       { t: 'Статус', v: (u) => (u.active ? '<span class="badge badge-green">Работает</span>' : '<span class="badge badge-red">Отключён</span>')
           + (u.must_change_password ? '<div class="muted">ждёт смены пароля</div>' : '') },
@@ -2282,7 +2284,7 @@ async function pageUsers() {
         <div class="form-grid">
           <label class="field"><span>Имя *</span><input name="full_name" required></label>
           <label class="field"><span>Телефон</span><input name="phone"></label>
-          <label class="field"><span>Роль</span><select name="role" id="f-role"><option value="manager">Менеджер</option><option value="owner">Руководитель</option></select></label>
+          <label class="field"><span>Роль</span><select name="role" id="f-role"><option value="manager">Менеджер</option><option value="owner">Руководитель</option><option value="admin">Администратор</option></select></label>
           <label class="field" id="f-city-wrap"><span>Город</span><select name="city_id" id="f-city">${opts(dicts.cities)}</select></label>
           ${scopeFields({ orders_scope: 'own', stock_cities: [] })}
           ${permFields({ perms: [] })}
@@ -2293,7 +2295,7 @@ async function pageUsers() {
       </form>`, true);
     // Руководителю город и доступы не нужны: он видит всё
     $('#f-role', m).addEventListener('change', (e) => {
-      $$('#f-city-wrap, .scope-field', m).forEach((el) => { el.hidden = e.target.value === 'owner'; });
+      $$('#f-city-wrap, .scope-field', m).forEach((el) => { el.hidden = e.target.value !== 'manager'; });
     });
     markOwnCity(m, $('#f-city', m).value);
     $('#f-city', m).addEventListener('change', (e) => markOwnCity(m, e.target.value));

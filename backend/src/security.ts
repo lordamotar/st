@@ -51,7 +51,7 @@ const show = (v: unknown) => (Array.isArray(v) ? (v.length ? v.map((x) => PERMS[
 
 // Текст оповещения и его вид (для галочек в настройках); null — не сообщать
 function message(e: any): { kind: string; key?: string; text: string } | null {
-  const who = e.actor ? `${h(e.actor)}${e.actor_role === 'owner' ? ' (руководитель)' : ''}` : 'неизвестный';
+  const who = e.actor ? `${h(e.actor)}${e.actor_role === 'owner' ? ' (руководитель)' : e.actor_role === 'admin' ? ' (администратор)' : ''}` : 'неизвестный';
   const where = e.ip ? `\nАдрес: <code>${h(e.ip)}</code>${e.ua ? `\nБраузер: ${h(String(e.ua).slice(0, 120))}` : ''}` : '';
   if (e.action === 'LOGIN_FAILED') {
     if (e.fails < 5) return null;
@@ -70,7 +70,7 @@ function message(e: any): { kind: string; key?: string; text: string } | null {
   };
   if (acts[e.action]) return { kind: 'accounts', text: acts[e.action] };
   if (e.table === 'users') {
-    if (e.action === 'INSERT') return { kind: 'accounts', text: `👤 <b>Добавлен сотрудник</b>\n${h(e.new?.full_name)} — ${e.new?.role === 'owner' ? 'руководитель' : 'менеджер'}\nДобавил: ${who}` };
+    if (e.action === 'INSERT') return { kind: 'accounts', text: `👤 <b>Добавлен сотрудник</b>\n${h(e.new?.full_name)} — ${({ owner: 'руководитель', admin: 'администратор' } as Record<string, string>)[e.new?.role] ?? 'менеджер'}\nДобавил: ${who}` };
     if (e.action === 'DELETE') return { kind: 'accounts', text: `🗑 <b>Удалён сотрудник</b>\n${h(e.old?.full_name)}\nУдалил: ${who}` };
     const changes = Object.keys(FIELDS).filter((k) => JSON.stringify(e.old?.[k]) !== JSON.stringify(e.new?.[k]))
       .map((k) => `• ${FIELDS[k]}: ${h(show(e.old?.[k]))} → <b>${h(show(e.new?.[k]))}</b>`);

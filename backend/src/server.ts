@@ -704,7 +704,7 @@ app.post('/api/users', {
   schema: {
     body: {
       type: 'object', required: ['full_name', 'role', 'login', 'password'],
-      properties: { full_name: str, phone: str, role: { enum: ['owner', 'manager'] }, city_id: int, ...loginBody, ...scopeBody },
+      properties: { full_name: str, phone: str, role: { enum: ['owner', 'admin', 'manager'] }, city_id: int, ...loginBody, ...scopeBody },
     },
   },
 }, async (req) => {
