@@ -114,3 +114,23 @@ export async function startSecurityAlerts(log: FastifyBaseLogger) {
   };
   await connect();
 }
+
+// Новая заявка с сайта → чат филиала (cities.tg_chat_id) тем же ботом. Нет бота или чата у филиала — молча пропускаем.
+export async function notifyLead(id: number, log: FastifyBaseLogger) {
+  const [{ l }] = await withUser(null, async (c) => (await c.query('SELECT lead_tg($1) AS l', [id])).rows);
+  if (!l?.token || !l.chat) return;
+  const p = String(l.phone ?? '');
+  const phone = /^7\d{10}$/.test(p) ? `+7 (${p.slice(1, 4)}) ${p.slice(4, 7)}-${p.slice(7, 9)}-${p.slice(9)}` : p;
+  const product = l.product ? `${l.product}${l.variant ? ` — ${l.variant}` : ''}${l.sku ? ` (${l.sku})` : ''}` : '';
+  const site = (process.env.SITE_URL ?? '').replace(/\/$/, '');
+  const text = [
+    `${l.preorder ? '🕒 <b>Предзаказ с сайта</b>' : '🛒 <b>Новая заявка с сайта</b>'} · ${h(l.city)}`,
+    `Имя: <b>${h(l.name)}</b>`, `Телефон: ${h(phone)}`,
+    product && `Товар: ${h(product)}`, l.message && `Комментарий: ${h(l.message)}`,
+    l.utm_source && `Реклама: ${h(l.utm_source)}`, l.lang === 'kk' && 'Язык: казахский',
+    site && `\n<a href="${h(site)}/crm/#leads">Открыть заявки</a>`,
+    `\n<i>${new Date(l.at).toLocaleString('ru-RU', { timeZone: 'Asia/Almaty' })}</i>`,
+  ].filter(Boolean).join('\n');
+  const st = await sendTelegram(l.token, l.chat, text);
+  if (!st.ok) log.warn({ error: st.error, city: l.city }, 'Telegram: заявка в чат филиала не отправлена');
+}

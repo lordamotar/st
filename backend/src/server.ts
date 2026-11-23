@@ -1020,7 +1020,7 @@ app.post('/api/reviews/:id/delete', async (req) => {
 const SITE_INFO: Record<string, { cols: string[]; extra?: string; order: string; required?: string[]; del?: boolean }> = {
   cities: {
     cols: ['name', 'active', 'on_site', 'slug', 'name_kk', 'name_in', 'name_kk_in', 'address', 'address_kk', 'phone',
-      'whatsapp', 'opening_hours', 'lat', 'lng', 'map_url'],
+      'whatsapp', 'opening_hours', 'lat', 'lng', 'map_url', 'tg_chat_id'],
     // Сколько товара на складе: выключить филиал с остатками база не даст
     extra: '(SELECT coalesce(sum(m.qty), 0) FROM stock_movements m WHERE m.city_id = cities.id)::int AS stock',
     order: 'active DESC, id', required: ['name'],

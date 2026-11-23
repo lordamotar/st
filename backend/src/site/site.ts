@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { withUser } from '../db.ts';
+import { notifyLead } from '../security.ts';
 import { T, type Lang } from './i18n.ts';
 
 // Пустое значение в .env = значение по умолчанию
@@ -891,10 +892,12 @@ async function postLead(req: FastifyRequest, reply: FastifyReply) {
   const utmSrc = typeof b.utm === 'string' ? (() => { try { return JSON.parse(b.utm); } catch { return {}; } })() : (b.utm ?? b);
   const utm = Object.fromEntries(UTM_KEYS.filter((k) => typeof utmSrc?.[k] === 'string').map((k) => [k, utmSrc[k].slice(0, 200)]));
   const page = str(req.headers.referer, 500);
-  await withUser(null, (c) => c.query('SELECT create_lead($1, $2, $3, $4, $5, $6, $7, $8, $9)', [
+  const [{ id }] = await withUser(null, async (c) => (await c.query('SELECT create_lead($1, $2, $3, $4, $5, $6, $7, $8, $9) AS id', [
     str(b.name, 100), str(b.phone, 30), str(b.city, 50), str(b.product, 200), str(b.sku, 100),
     str(b.message, 1000), lang, page, JSON.stringify(utm),
-  ]));
+  ])).rows);
+  // В чат филиала — не дожидаясь Telegram: покупатель сразу видит «спасибо»
+  notifyLead(id, req.log).catch((err) => req.log.error({ err }, 'Telegram: ошибка отправки заявки'));
   return done();
 }
 
