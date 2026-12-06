@@ -134,3 +134,27 @@ export async function notifyLead(id: number, log: FastifyBaseLogger) {
   const st = await sendTelegram(l.token, l.chat, text);
   if (!st.ok) log.warn({ error: st.error, city: l.city }, 'Telegram: заявка в чат филиала не отправлена');
 }
+
+// Имя бота (@username) — показываем сотруднику, куда отправить код-связку для 2FA
+export async function botUsername(token: string): Promise<string | null> {
+  try {
+    const res = await fetch(`${TG}/bot${token}/getMe`, { signal: AbortSignal.timeout(10_000) });
+    const out = (await res.json().catch(() => ({}))) as { ok?: boolean; result?: { username?: string } };
+    return out.ok ? out.result?.username ?? null : null;
+  } catch { return null; }
+}
+
+// Найти личный чат сотрудника по коду-связке: сообщение боту, содержащее этот код
+export async function findLinkChat(token: string, code: string): Promise<string | null> {
+  const res = await fetch(`${TG}/bot${token}/getUpdates?allowed_updates=${encodeURIComponent('["message"]')}`,
+    { signal: AbortSignal.timeout(10_000) });
+  const out = (await res.json().catch(() => ({}))) as { ok?: boolean; result?: any[] };
+  if (!out.ok) return null;
+  const want = code.trim().toLowerCase();
+  // Берём последнее совпадение
+  for (const u of [...(out.result ?? [])].reverse()) {
+    const m = u.message;
+    if (m?.chat?.type === 'private' && String(m.text ?? '').toLowerCase().includes(want)) return String(m.chat.id);
+  }
+  return null;
+}

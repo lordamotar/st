@@ -12,7 +12,10 @@ import { T, type Lang } from './i18n.ts';
 
 // Пустое значение в .env = значение по умолчанию
 const SITE_URL = (process.env.SITE_URL || `http://localhost:${process.env.PORT ?? 3000}`).replace(/\/$/, '');
-const SITE_NAME = process.env.SITE_NAME || 'Мебель';
+const ENV_NAME = process.env.SITE_NAME || 'Stoly Sklad';
+// Действующее название: из настроек CRM (site_settings.site_name), иначе из .env, иначе запасное.
+// Обновляется в data() на каждый рендер; меняется редко и одинаково для всех, поэтому гонок нет.
+let BRAND = ENV_NAME;
 const SOCIAL = (process.env.SITE_SOCIAL ?? '').split(',').map((s) => s.trim()).filter(Boolean);
 const { YANDEX_METRIKA_ID, GA4_ID } = process.env;
 
@@ -33,8 +36,9 @@ type Data = { cities: Row[]; cats: Row[]; products: Row[]; refs: Row[]; pages: R
 let cache: { at: number; data: Data } | null = null;
 // Невидимые символы попадают в адрес при копировании из 2ГИС — убираем, чтобы их не было в разметке и картах
 const cleanText = (v: string | null) => v?.replace(/[\u200B-\u200D\uFEFF]/g, '').trim() || null;
+const applyBrand = (d: Data) => { BRAND = (d.settings?.site_name || '').trim() || ENV_NAME; };
 async function data(): Promise<Data> {
-  if (cache && Date.now() - cache.at < 30_000) return cache.data;
+  if (cache && Date.now() - cache.at < 30_000) { applyBrand(cache.data); return cache.data; }
   const d = await withUser(null, async (c) => ({
     cities: (await c.query('SELECT * FROM v_site_cities ORDER BY id')).rows
       .map((x) => ({ ...x, address: cleanText(x.address), address_kk: cleanText(x.address_kk) })),
@@ -48,6 +52,7 @@ async function data(): Promise<Data> {
     settings: (await c.query('SELECT * FROM v_site_settings')).rows[0] ?? {},
   }));
   cache = { at: Date.now(), data: d };
+  applyBrand(d);
   return d;
 }
 // Заглушку и GTM включают из CRM — сайт должен увидеть это сразу, а не через 30 секунд
@@ -101,7 +106,7 @@ const ORG_ID = `${SITE_URL}/#org`;
 function orgLd(d: Data) {
   const phones = d.cities.filter((c) => c.phone);
   return {
-    '@type': 'Organization', '@id': ORG_ID, name: SITE_NAME, url: `${SITE_URL}/`,
+    '@type': 'Organization', '@id': ORG_ID, name: BRAND, url: `${SITE_URL}/`,
     ...(process.env.SITE_LOGO ? { logo: abs(process.env.SITE_LOGO) } : {}),
     ...(SOCIAL.length ? { sameAs: SOCIAL } : {}),
     ...(phones.length ? {
@@ -115,7 +120,7 @@ function orgLd(d: Data) {
 function storeLd(c: Row, l: Lang) {
   return {
     '@type': 'FurnitureStore', '@id': `${SITE_URL}/${c.slug}/#store`,
-    name: `${SITE_NAME} — ${cityName(c, l)}`, url: abs(U.city(l, c.slug)), parentOrganization: { '@id': ORG_ID },
+    name: `${BRAND} — ${cityName(c, l)}`, url: abs(U.city(l, c.slug)), parentOrganization: { '@id': ORG_ID },
     address: {
       '@type': 'PostalAddress', addressLocality: cityName(c, l), addressCountry: 'KZ',
       ...(c.address ? { streetAddress: loc(l, c.address, c.address_kk) } : {}),
@@ -173,7 +178,7 @@ function header(l: Lang, path: string, d: Data) {
     <a class="lang" href="${pre(other)}${path}" hreflang="${T[other].htmlLang}" lang="${T[other].htmlLang}">${t.switchLabel}</a>
   </div></div>
   <header class="hdr"><div class="wrap hdr-in">
-    <a class="logo" href="${U.home(l)}"><img src="${ICON}" alt="" width="40" height="40">${esc(SITE_NAME)}</a>
+    <a class="logo" href="${U.home(l)}"><img src="${ICON}" alt="" width="40" height="40">${esc(BRAND)}</a>
     <nav class="nav" aria-label="${esc(t.catalog)}">
       <a href="${U.catalog(l)}">${t.catalog}</a>
       ${d.cats.map((c) => `<a href="${U.cat(l, c.slug)}" class="nav-cat">${esc(catName(c, l))}</a>`).join('')}
@@ -188,12 +193,12 @@ function header(l: Lang, path: string, d: Data) {
 function footer(l: Lang, d: Data) {
   const t = T[l];
   return `<footer class="ftr"><div class="wrap ftr-grid">
-    <div><img class="ftr-logo" src="${LOGO}" alt="${esc(SITE_NAME)}" width="120" height="120" loading="lazy"><p class="muted">${esc(t.desc.home(joinList(d.cities.map((c) => cityName(c, l)), l)))}</p></div>
+    <div><img class="ftr-logo" src="${LOGO}" alt="${esc(BRAND)}" width="120" height="120" loading="lazy"><p class="muted">${esc(t.desc.home(joinList(d.cities.map((c) => cityName(c, l)), l)))}</p></div>
     <div><h3>${t.catalog}</h3>${d.cats.map((c) => `<a href="${U.cat(l, c.slug)}">${esc(catName(c, l))}</a>`).join('')}</div>
     <div><h3>${t.ourSalons}</h3>${d.cities.map((c) => `<a href="${U.city(l, c.slug)}">${esc(t.furnitureIn(cityIn(c, l)))}</a>`).join('')}</div>
-    <div><h3>${esc(SITE_NAME)}</h3>${d.pages.filter((pg) => pg.in_footer || pg.system).map((pg) =>
+    <div><h3>${esc(BRAND)}</h3>${d.pages.filter((pg) => pg.in_footer || pg.system).map((pg) =>
       `<a href="${U.page(l, pg.slug)}">${esc(loc(l, pg.title, pg.title_kk))}</a>`).join('')}</div>
-  </div><div class="wrap ftr-bottom small">© ${new Date().getFullYear()} ${esc(SITE_NAME)}</div></footer>`;
+  </div><div class="wrap ftr-bottom small">© ${new Date().getFullYear()} ${esc(BRAND)}</div></footer>`;
 }
 
 function layout(p: Page) {
@@ -212,7 +217,7 @@ ${p.noindex ? '<meta name="robots" content="noindex, follow">' : `<link rel="can
 <link rel="alternate" hreflang="kk-KZ" href="${abs('/kk' + p.path)}">
 <link rel="alternate" hreflang="x-default" href="${abs(p.path)}">`}
 <meta property="og:type" content="${p.ogType ?? 'website'}">
-<meta property="og:site_name" content="${esc(SITE_NAME)}">
+<meta property="og:site_name" content="${esc(BRAND)}">
 <meta property="og:title" content="${esc(p.title)}">
 <meta property="og:description" content="${esc(p.desc)}">
 <meta property="og:url" content="${url}">
@@ -347,7 +352,7 @@ function prose(src: string) {
     .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/(?!\/)[^\s)]*)\)/g, (_m, text, url) =>
       `<a href="${url}"${url.startsWith('/') ? '' : ' rel="noopener" target="_blank"'}>${text}</a>`);
-  return src.replace(/\r/g, '').replaceAll('{site}', SITE_NAME).trim().split(/\n{2,}/).map((block) => {
+  return src.replace(/\r/g, '').replaceAll('{site}', BRAND).trim().split(/\n{2,}/).map((block) => {
     const lines = block.split('\n').filter((x) => x.trim());
     const out: string[] = [];
     if (/^##\s+/.test(lines[0] ?? '')) out.push(`<h2>${inline(lines.shift()!.replace(/^##\s+/, ''))}</h2>`);
@@ -359,7 +364,7 @@ function prose(src: string) {
 }
 const pageBody = (pg: Row | undefined, l: Lang) => (pg ? loc(l, pg.body ?? '', pg.body_kk) : '');
 const pageSeo = (pg: Row | undefined, l: Lang, title: string, desc: string) => ({
-  title: pg && loc(l, pg.seo_title ?? '', pg.seo_title_kk) ? `${loc(l, pg.seo_title ?? '', pg.seo_title_kk)} | ${SITE_NAME}` : `${title} | ${SITE_NAME}`,
+  title: pg && loc(l, pg.seo_title ?? '', pg.seo_title_kk) ? `${loc(l, pg.seo_title ?? '', pg.seo_title_kk)} | ${BRAND}` : `${title} | ${BRAND}`,
   desc: (pg && loc(l, pg.seo_description ?? '', pg.seo_description_kk)) || desc,
 });
 
@@ -405,7 +410,7 @@ const shuffle = <X>(a: X[]) => a.map((x) => [Math.random(), x] as const).sort((x
 function slider(l: Lang, d: Data, h1: string) {
   const t = T[l];
   const n = d.slides.length;
-  return `<section class="slider" data-slider aria-roledescription="carousel" aria-label="${esc(SITE_NAME)}">
+  return `<section class="slider" data-slider aria-roledescription="carousel" aria-label="${esc(BRAND)}">
     <div class="slider-h1 wrap"><h1>${esc(h1)}</h1></div>
     ${d.slides.map((s, i) => {
       const media = s.media_type === 'video'
@@ -437,7 +442,7 @@ function pageHome(l: Lang, d: Data) {
   const faq = commonFaq(l, d);
   const body = `
     ${d.slides.length ? slider(l, d, t.heroTitle(citiesIn)) : `<section class="hero"><div class="hero-text">
-      <p class="eyebrow">${esc(SITE_NAME)}</p>
+      <p class="eyebrow">${esc(BRAND)}</p>
       <h1>${esc(t.heroTitle(citiesIn))}</h1>
       <p class="lead-text">${t.heroText}</p>
       <p class="hero-actions"><a class="btn btn-accent" href="${U.catalog(l)}">${t.toCatalog}</a> <a class="btn btn-ghost" href="${U.contacts(l)}">${t.leadTitle}</a></p>
@@ -459,9 +464,9 @@ function pageHome(l: Lang, d: Data) {
     ${faqBlock(faq, l)}`;
   return layout({
     lang: l, path: '/', d, body,
-    title: t.title.home(SITE_NAME, joinList(d.cities.map((c) => (l === 'kk' ? cityName(c, l) : cityIn(c, l))), l)),
+    title: t.title.home(BRAND, joinList(d.cities.map((c) => (l === 'kk' ? cityName(c, l) : cityIn(c, l))), l)),
     desc: t.desc.home(citiesIn),
-    ld: [{ '@type': 'WebSite', '@id': `${SITE_URL}/#website`, url: `${SITE_URL}/`, name: SITE_NAME, inLanguage: ['ru-KZ', 'kk-KZ'], publisher: { '@id': ORG_ID } },
+    ld: [{ '@type': 'WebSite', '@id': `${SITE_URL}/#website`, url: `${SITE_URL}/`, name: BRAND, inLanguage: ['ru-KZ', 'kk-KZ'], publisher: { '@id': ORG_ID } },
       ...d.cities.map((c) => storeLd(c, l)), faqLd(faq)],
   });
 }
@@ -481,7 +486,7 @@ function pageCatalog(l: Lang, d: Data, cat?: Row) {
       `<a class="chip" href="${U.cityCat(l, c.slug, cat.slug)}">${esc(t.catIn(catName(cat, l), cityIn(c, l)))}</a>`).join('')}</div></section>` : ''}`;
   return layout({
     lang: l, path: cat ? `/catalog/${cat.slug}/` : '/catalog/', d, body,
-    title: cat ? t.title.category(catName(cat, l), from, SITE_NAME) : t.title.catalog(SITE_NAME),
+    title: cat ? t.title.category(catName(cat, l), from, BRAND) : t.title.catalog(BRAND),
     desc: cat ? t.desc.category(catName(cat, l), products.length, from) : t.desc.catalog,
     ld: [crumbsLd(trail), listLd(products, l)],
   });
@@ -612,7 +617,7 @@ function pageProduct(l: Lang, d: Data, p: Row, reviewSent = false) {
   const seoTitle = loc(l, p.seo_title !== p.name ? p.seo_title : '', p.seo_title_kk !== p.name_kk ? p.seo_title_kk : '');
   return layout({
     lang: l, path: `/catalog/${p.category_slug}/${p.slug}/`, d, body, ogType: 'product',
-    title: seoTitle ? `${seoTitle} | ${SITE_NAME}` : t.title.product(name, minPrice, SITE_NAME),
+    title: seoTitle ? `${seoTitle} | ${BRAND}` : t.title.product(name, minPrice, BRAND),
     desc: (loc(l, p.seo_description ?? '', p.seo_description_kk) || short || name) + (dims ? ` ${t.size}: ${dims}.` : '')
       + (stockCities.length ? ` ${t.inStockIn}: ${stockCities.map((c) => cityName(c, l)).join(', ')}.` : ''),
     image: first?.url, preload: first?.url,
@@ -638,7 +643,7 @@ function pageCity(l: Lang, d: Data, c: Row, cat?: Row) {
     ${leadForm(l, d, { city: c.slug })}`;
   return layout({
     lang: l, path: cat ? `/${c.slug}/${cat.slug}/` : `/${c.slug}/`, d, body,
-    title: cat ? t.title.cityCat(catName(cat, l), inCity, SITE_NAME) : t.title.city(inCity, SITE_NAME),
+    title: cat ? t.title.cityCat(catName(cat, l), inCity, BRAND) : t.title.city(inCity, BRAND),
     desc: cat ? t.desc.cityCat(catName(cat, l), inCity) : t.desc.city(inCity),
     noindex: !here.length, // пустая страница города не нужна в поиске
     ld: [crumbsLd(trail), ...(cat ? [] : [storeLd(c, l)]), ...(here.length ? [listLd(here, l)] : [])],
@@ -733,20 +738,20 @@ function pageStatic(l: Lang, d: Data, pg: Row) {
   const trail: [string, string][] = [[t.home, U.home(l)], [title, U.page(l, pg.slug)]];
   const text = pageBody(pg, l);
   const body = `${pageHead(trail, title)}<div class="prose">${prose(text)}</div>${faqBlock(faq, l)}`;
-  const firstPara = text.replaceAll('{site}', SITE_NAME).replace(/^##.*$/gm, '').replace(/[*[\]]|\(.*?\)/g, '').trim().split(/\n/)[0]?.slice(0, 160) ?? '';
+  const firstPara = text.replaceAll('{site}', BRAND).replace(/^##.*$/gm, '').replace(/[*[\]]|\(.*?\)/g, '').trim().split(/\n/)[0]?.slice(0, 160) ?? '';
   return layout({ lang: l, path: `/${pg.slug}/`, d, body, ...pageSeo(pg, l, title, firstPara || title),
     ld: [crumbsLd(trail), ...(faq.length ? [faqLd(faq)] : [])] });
 }
 
 function pageThanks(l: Lang, d: Data) {
   const t = T[l];
-  return layout({ lang: l, path: '/thanks/', d, noindex: true, title: `${t.thanksTitle} | ${SITE_NAME}`, desc: t.sent,
+  return layout({ lang: l, path: '/thanks/', d, noindex: true, title: `${t.thanksTitle} | ${BRAND}`, desc: t.sent,
     body: `<section class="center"><h1>✓ ${t.thanksTitle}</h1><p class="lead-text">${t.sent}</p><p><a class="btn btn-primary" href="${U.catalog(l)}">${t.back}</a></p></section>` });
 }
 
 function page404(l: Lang, d: Data) {
   const t = T[l];
-  return layout({ lang: l, path: '/404/', d, noindex: true, title: `${t.notFound} | ${SITE_NAME}`, desc: t.notFoundText,
+  return layout({ lang: l, path: '/404/', d, noindex: true, title: `${t.notFound} | ${BRAND}`, desc: t.notFoundText,
     body: `<section class="nf">
       <div class="nf-code" aria-hidden="true">4<span>0</span>4</div>
       <h1>${t.notFound}</h1>
@@ -772,7 +777,7 @@ function pageMaintenance(l: Lang, d: Data) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>${esc(t.maintenance)} | ${esc(SITE_NAME)}</title>
+<title>${esc(t.maintenance)} | ${esc(BRAND)}</title>
 <meta name="theme-color" content="#000000">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -784,13 +789,13 @@ ${analytics(d.settings.gtm_id)}
 <body class="maint">
 ${gtmNoscript(d.settings.gtm_id)}
 <main class="maint-in">
-  <img class="maint-logo" src="${LOGO}" alt="${esc(SITE_NAME)}" width="96" height="96">
+  <img class="maint-logo" src="${LOGO}" alt="${esc(BRAND)}" width="96" height="96">
   <span class="maint-badge"><i></i>${t.maintenanceBadge}</span>
   <h1>${esc(t.maintenance)}</h1>
   <p class="maint-text">${esc(t.maintenanceText)}</p>
   <div class="maint-bar" aria-hidden="true"><span></span></div>
   ${salons ? `<p class="maint-call">${t.maintenanceCall}</p><div class="maint-salons">${salons}</div>` : ''}
-  <footer class="maint-foot"><span>© ${new Date().getFullYear()} ${esc(SITE_NAME)}</span>
+  <footer class="maint-foot"><span>© ${new Date().getFullYear()} ${esc(BRAND)}</span>
     <a href="${l === 'kk' ? '/' : '/kk/'}" lang="${T[t.other].htmlLang}">${t.switchLabel}</a></footer>
 </main>
 </body>
@@ -850,9 +855,9 @@ function llms(d: Data, full: boolean) {
     const cities = d.cities.filter((c) => p.city_ids.includes(c.id)).map((c) => c.name);
     return `- [${p.name}](${abs(U.product(l, p))}): ${priceText(p, l)}${p.short_description ? `; ${p.short_description}` : ''}; ${[isPre(p, p.city_ids) && preText(p, l).toLowerCase(), cities.length ? `в наличии: ${cities.join(', ')}` : !isPre(p, p.city_ids) && 'под заказ'].filter(Boolean).join('; ')}`;
   };
-  return `# ${SITE_NAME}
+  return `# ${BRAND}
 
-> Магазин мебели в Казахстане: обеденные столы, столы-трансформеры и стулья. Салоны: ${d.cities.map((c) => c.name).join(', ')}. Цены в тенге (₸) указаны на сайте и актуальны на момент загрузки страницы. Сайт на русском и казахском (/kk/).
+> Магазин столов и стульев в Казахстане: обеденные столы, столы-трансформеры и стулья. Салоны: ${d.cities.map((c) => c.name).join(', ')}. Цены в тенге (₸) указаны на сайте и актуальны на момент загрузки страницы. Сайт на русском и казахском (/kk/).
 
 ## Как купить
 - Оставить заявку на любой странице сайта или написать в WhatsApp салона — менеджер перезвонит и оформит заказ.

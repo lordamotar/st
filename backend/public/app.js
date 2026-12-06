@@ -186,14 +186,32 @@ function showLogin(msg = '') {
   $('#top').hidden = true;
   $('#burger').hidden = true;
   main.innerHTML = `<form class="login" id="f">
-    <img class="login-logo" src="/assets/logo.png?v=2" alt="Stoly Stuliya" width="120" height="120">
+    <img class="login-logo" src="/assets/logo.png?v=2" alt="Stoly Sklad" width="120" height="120">
     <h1>Вход в систему</h1>
     <label class="field"><span>Логин</span><input name="login" autocomplete="username" required autofocus></label>
     <label class="field"><span>Пароль</span><input name="password" type="password" autocomplete="current-password" required></label>
     <p class="error">${esc(msg)}</p>
     <button type="submit" class="btn btn-primary">Войти</button>
     <button type="button" class="link login-lang" data-lang-toggle>🌐 Қазақша</button></form>`;
-  onSubmit($('#f'), async (d) => { await api('/login', d); await start(); });
+  onSubmit($('#f'), async (d) => {
+    const r = await api('/login', d);
+    if (r && r.twofa) return show2fa();
+    await start();
+  });
+}
+
+// Второй шаг входа: код из Telegram
+function show2fa() {
+  main.innerHTML = `<form class="login" id="f2">
+    <img class="login-logo" src="/assets/logo.png?v=2" alt="Stoly Sklad" width="120" height="120">
+    <h1>Подтверждение входа</h1>
+    <p class="muted">Мы отправили код в ваш Telegram. Введите его, чтобы войти.</p>
+    <label class="field"><span>Код из Telegram</span><input name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus></label>
+    <p class="error"></p>
+    <button type="submit" class="btn btn-primary">Войти</button>
+    <button type="button" class="link login-lang" id="back-login">← Назад</button></form>`;
+  $('#back-login').addEventListener('click', () => showLogin());
+  onSubmit($('#f2'), async (d) => { await api('/login/2fa', { code: d.code.trim() }); await start(); });
 }
 
 $('#logout').addEventListener('click', async () => { await api('/logout', {}).catch(() => {}); showLogin(); });
@@ -203,10 +221,12 @@ async function start() {
   // Пароль сброшен руководителем: пока не задан свой, программа не открывается
   if (me.must_change_password) return showForcedPassword();
   dicts = await api('/dicts');
+  applyBrandCrm();
   $('#top').hidden = false;
   $('#burger').hidden = false;
   renderWho();
   route();
+  renderTwofaReminder();
   offerDraft();
 }
 const renderWho = () => {
@@ -244,6 +264,28 @@ function showForcedPassword() {
   });
 }
 
+// Название компании в CRM берём из настроек сайта (приходит в /api/me), иначе запасное
+const CRM_NAME = () => (me?.site_name || 'Stoly Sklad');
+function applyBrandCrm() {
+  const n = CRM_NAME();
+  const st = $('.side-title'); if (st) st.textContent = n;
+  document.title = `${n} — учёт продаж`;
+}
+
+// Напоминание о 2FA вверху экрана, пока вход через Telegram не настроен
+function renderTwofaReminder() {
+  const c = $('.content');
+  let b = $('#gbanner');
+  if (!me || me.twofa) { if (b) b.remove(); return; }
+  if (!b) { b = document.createElement('div'); b.id = 'gbanner'; c.insertBefore(b, c.firstChild); }
+  b.className = 'gbanner';
+  b.innerHTML = `<span>🔐 Для безопасности настройте вход через Telegram (двухфакторную аутентификацию).</span>
+    <button type="button" class="btn btn-sm" id="gb-setup">Настроить</button>
+    <button type="button" class="link" id="gb-hide">Позже</button>`;
+  $('#gb-setup').addEventListener('click', () => openProfile());
+  $('#gb-hide').addEventListener('click', () => b.remove());
+}
+
 function openProfile() {
   const m = openModal(`${modalHead('⚙️ Мой профиль')}
     <div class="modal-body">
@@ -261,8 +303,45 @@ function openProfile() {
         <p class="muted">После смены пароля вход на других устройствах закроется.</p>
         <p class="error"></p><button type="submit" class="btn btn-primary btn-sm">🔑 Сменить пароль</button>
       </form>
+      <hr>
+      <div id="pf-2fa"></div>
     </div>
     <div class="modal-footer"><button type="button" class="btn" data-close>Закрыть</button></div>`, true);
+  const tf = $('#pf-2fa', m);
+  function render2fa() {
+    if (me.twofa) {
+      tf.innerHTML = `<h3>Вход через Telegram (2FA)</h3>
+        <p class="muted">Включён: при входе после пароля нужен код из Telegram.</p>
+        <button type="button" class="btn btn-sm" id="tf-off">Отключить</button><p class="error"></p>`;
+      $('#tf-off', tf).addEventListener('click', async () => {
+        try { await api('/me/2fa/off', {}); me = await api('/me'); render2fa(); renderTwofaReminder(); toast('Двухфакторный вход отключён'); }
+        catch (x) { showError(x, $('.error', tf)); }
+      });
+    } else {
+      tf.innerHTML = `<h3>Вход через Telegram (2FA)</h3>
+        <p class="muted">Добавьте второй шаг входа: после пароля код будет приходить в ваш Telegram.</p>
+        <button type="button" class="btn btn-primary btn-sm" id="tf-start">Настроить</button>
+        <div id="tf-steps" hidden></div><p class="error"></p>`;
+      $('#tf-start', tf).addEventListener('click', async () => {
+        try {
+          const { code, bot } = await api('/me/2fa/start', {});
+          const to = bot ? `боту <b>@${esc(bot)}</b>` : 'вашему боту безопасности в Telegram';
+          const steps = $('#tf-steps', tf);
+          steps.hidden = false;
+          steps.innerHTML = `<ol class="tf-ol">
+            <li>Откройте ${to} и нажмите «Запустить» (Start).</li>
+            <li>Отправьте боту этот код: <code class="tf-code">${esc(code)}</code></li>
+            <li>Нажмите «Проверить».</li></ol>
+            <button type="button" class="btn btn-primary btn-sm" id="tf-confirm">Проверить</button>`;
+          $('#tf-confirm', tf).addEventListener('click', async () => {
+            try { await api('/me/2fa/confirm', {}); me = await api('/me'); render2fa(); renderTwofaReminder(); toast('Двухфакторный вход включён', 'success'); }
+            catch (x) { showError(x, $('.error', tf)); }
+          });
+        } catch (x) { showError(x, $('.error', tf)); }
+      });
+    }
+  }
+  render2fa();
   onSubmit($('#pf-main', m), async (d) => {
     await api('/me/profile', { full_name: d.full_name, phone: d.phone.trim() || null });
     me = await api('/me');
@@ -2275,6 +2354,7 @@ async function pageUsers() {
       { t: '', v: (u) => `${u.role === 'manager' ? `<button class="btn btn-sm" data-access="${u.id}">⚙️ Доступы</button>` : ''}
           <button class="btn btn-sm" data-pw="${u.id}">🔑 ${u.login ? 'Логин' : 'Дать доступ'}</button>
           ${u.login && u.id !== me.id ? `<button class="btn btn-sm" data-reset="${u.id}" title="Выдать временный пароль">♻️ Сбросить пароль</button>` : ''}
+          ${u.twofa && u.id !== me.id ? `<button class="btn btn-sm" data-tfr="${u.id}" title="Сбросить привязку Telegram">🔐 Сбросить 2FA</button>` : ''}
           <button class="btn btn-sm" data-active="${u.id}">${u.active ? '⛔ Отключить' : '✅ Включить'}</button>` },
     ], rows)}</div>`;
 
@@ -2337,6 +2417,14 @@ async function pageUsers() {
         .then(() => toast('Скопировано', 'success'), () => toast('Не удалось скопировать — перепишите вручную', 'error')));
       await pageUsers();
     } catch (x) { showError(x); }
+  }));
+
+  // Сброс 2FA: сотрудник потерял Telegram — снимаем привязку, при следующем входе 2FA не спросят
+  $$('[data-tfr]').forEach((b) => b.addEventListener('click', async () => {
+    const u = rows.find((x) => x.id === Number(b.dataset.tfr));
+    if (!b.dataset.sure) { b.dataset.sure = '1'; b.textContent = 'Точно сбросить 2FA?'; return; }
+    try { await api(`/users/${u.id}/2fa-reset`, {}); await reload(`${u.full_name}: двухфакторный вход сброшен`); }
+    catch (x) { showError(x); }
   }));
 
   $$('[data-access]').forEach((b) => b.addEventListener('click', () => {
@@ -2629,6 +2717,14 @@ async function pageSiteGeneral() {
     <div class="header"><h1>🌐 Сайт</h1>
       <div class="header-right"><a class="btn btn-sm" href="/" target="_blank" rel="noopener">Открыть сайт ↗</a>
         <div class="tabs">${SITE_TABS.map(([k, t]) => `<button class="tab ${k === siteKind ? 'active' : ''}" data-skind="${k}">${t}</button>`).join('')}</div></div></div>
+    <form id="sname" class="site-card" autocomplete="off">
+      <h3>🏷 Название компании</h3>
+      <label class="field"><span>Название</span>
+        <input name="site_name" maxlength="60" value="${esc(s.site_name ?? '')}" placeholder="Напр.: Stoly Sklad"></label>
+      <p class="muted">Показывается в шапке и подвале сайта, в заголовках вкладок, в разметке для Google и на странице техработ, а также в этой программе. Пусто — возьмётся значение из настроек сервера (.env).</p>
+      <p class="error"></p>
+      <button type="submit" class="btn btn-primary btn-sm">💾 Сохранить</button>
+    </form>
     <div class="site-card">
       <h3>🚧 Заглушка сайта ${s.maintenance ? badgeOf('Включена', 'red') : badgeOf('Выключена', 'gray')}</h3>
       <div class="perm-checks"><label><input type="checkbox" id="maint" ${s.maintenance ? 'checked' : ''}> <b>Показывать «Ведутся технические работы»</b>
@@ -2644,6 +2740,14 @@ async function pageSiteGeneral() {
       <button type="submit" class="btn btn-primary btn-sm">💾 Сохранить</button>
     </form>`;
   $$('[data-skind]').forEach((b) => b.addEventListener('click', () => { siteKind = b.dataset.skind; pageSite().catch((x) => showError(x)); }));
+  $('#sname').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try {
+      await api('/site-settings', { site_name: f.site_name.value.trim() || null });
+      me = await api('/me'); applyBrandCrm(); toast('Сохранено', 'success'); await pageSiteGeneral();
+    } catch (x) { showError(x, $('.error', f)); }
+  });
   $('#maint').addEventListener('change', async (e) => {
     const on = e.target.checked;
     if (on && !confirm('Включить заглушку? Покупатели не увидят сайт, пока вы её не выключите.')) { e.target.checked = false; return; }

@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import sharp from 'sharp';
 import { withUser } from './db.ts';
 import { registerSite, resetSiteCache } from './site/site.ts';
-import { findChats, sendTelegram, startSecurityAlerts, tgStatus } from './security.ts';
+import { botUsername, findChats, findLinkChat, sendTelegram, startSecurityAlerts, tgStatus } from './security.ts';
 
 // Права доступа здесь не дублируются: их проверяет база (RLS и функции в db/init).
 // Бэкенд только узнаёт, кто вошёл, и передаёт это базе через app.user_id.
@@ -110,6 +110,12 @@ const logEvent = (id: number | null, action: string, req: FastifyRequest, extra:
   withUser(null, (c) => c.query('SELECT log_event($1, $2, $3)', [id, action,
     JSON.stringify({ ip: req.ip, ua: String(req.headers['user-agent'] ?? '').slice(0, 200), ...extra })])).catch((e) => req.log.error(e));
 
+// Токен бота безопасности для серверных отправок (2FA-коды). Читается без входа через SECURITY DEFINER.
+const securityToken = async (): Promise<string | null> => {
+  const [s] = await withUser(null, async (c) => (await c.query('SELECT tg_token FROM security_tg()')).rows);
+  return s?.tg_token ?? null;
+};
+
 app.post('/api/login', {
   schema: { body: { type: 'object', required: ['login', 'password'], properties: { login: str, password: str } } },
 }, async (req, reply) => {
@@ -125,7 +131,32 @@ app.post('/api/login', {
     return reply.code(401).send({ error: 'Неверный логин или пароль' });
   }
   loginFails.delete(req.ip);
+  // Двухфакторный вход: если у сотрудника привязан Telegram — шлём код и ждём его, сессию пока не выдаём
+  const [{ tf }] = await withUser(null, async (c) => (await c.query('SELECT twofa_issue($1) AS tf', [id])).rows);
+  if (tf) {
+    const token = await securityToken();
+    if (!token) return reply.code(503).send({ error: 'Вход через Telegram настроен, но бот недоступен. Обратитесь к руководителю' });
+    const st = await sendTelegram(token, tf.chat, `🔐 Код для входа: <b>${tf.code}</b>\nДействует 5 минут. Если это не вы — смените пароль.`);
+    if (!st.ok) return reply.code(502).send({ error: 'Не удалось отправить код в Telegram, попробуйте ещё раз' });
+    reply.setCookie('sid_2fa', `${id}.${now + 5 * 60_000}`, { signed: true, httpOnly: true, sameSite: 'strict', secure: 'auto', path: '/', maxAge: 300 });
+    return { twofa: true };
+  }
   startSession(reply, id, now);
+  return { ok: true };
+});
+
+// Второй шаг входа: код из Telegram. Доказательство, что пароль уже проверен, — подписанная cookie sid_2fa
+app.post('/api/login/2fa', {
+  schema: { body: { type: 'object', required: ['code'], properties: { code: str } } },
+}, async (req, reply) => {
+  const raw = req.cookies.sid_2fa ? req.unsignCookie(req.cookies.sid_2fa) : null;
+  const [id, exp] = raw?.valid ? raw.value!.split('.').map(Number) : [];
+  if (!id || !(exp > Date.now())) return reply.code(401).send({ error: 'Время подтверждения истекло, войдите заново' });
+  const [{ ok }] = await withUser(null, async (c) => (await c.query('SELECT twofa_check($1, $2) AS ok', [id, (req.body as any).code])).rows);
+  await logEvent(id, ok ? 'LOGIN_2FA' : 'LOGIN_2FA_FAILED', req);
+  if (!ok) return reply.code(401).send({ error: 'Неверный или просроченный код' });
+  reply.clearCookie('sid_2fa', { path: '/' });
+  startSession(reply, id, Date.now());
   return { ok: true };
 });
 
@@ -138,7 +169,8 @@ app.post('/api/logout', async (req, reply) => {
 
 app.get('/api/me', async (req, reply) => {
   const [me] = await q(req, `SELECT u.id, u.full_name, u.phone, u.role, u.city_id, c.name AS city, u.orders_scope, u.stock_cities,
-                                    u.perms, u.must_change_password, l.login
+                                    u.perms, u.must_change_password, l.login, has_twofa(u.id) AS twofa,
+                                    (SELECT site_name FROM v_site_settings) AS site_name
                              FROM current_app_user() u LEFT JOIN cities c ON c.id = u.city_id
                              LEFT JOIN LATERAL (SELECT login FROM user_logins WHERE user_id = u.id) l ON true`);
   if (!me?.id) {
@@ -165,6 +197,29 @@ app.post('/api/me/password', {
   const id = userId(req);
   const [{ at }] = await q(req, 'SELECT change_my_password($1, $2) AS at', [b.old_password, b.new_password]);
   startSession(reply, id, Number(at));
+  return { ok: true };
+});
+
+// ---------- Двухфакторный вход через Telegram (настраивает сам сотрудник) ----------
+// Шаг 1: выдать код-связку и имя бота, куда его отправить
+app.post('/api/me/2fa/start', async (req) => {
+  const [{ code }] = await q(req, 'SELECT twofa_begin_link() AS code');
+  const token = await securityToken();
+  return { code, bot: token ? await botUsername(token) : null };
+});
+// Шаг 2: найти сообщение сотрудника боту по коду-связке и привязать его чат
+app.post('/api/me/2fa/confirm', async (req) => {
+  const [{ code }] = await q(req, 'SELECT twofa_pending_link() AS code');
+  if (!code) throw httpError(400, 'Сначала нажмите «Настроить» и отправьте код боту');
+  const token = await securityToken();
+  if (!token) throw httpError(503, 'Бот недоступен: обратитесь к руководителю');
+  const chat = await findLinkChat(token, code);
+  if (!chat) throw httpError(400, 'Не нашли ваше сообщение боту. Отправьте код боту и нажмите «Проверить» ещё раз');
+  await q(req, 'SELECT twofa_confirm_link($1)', [chat]);
+  return { ok: true };
+});
+app.post('/api/me/2fa/off', async (req) => {
+  await q(req, 'SELECT twofa_disable_self()');
   return { ok: true };
 });
 
@@ -675,7 +730,7 @@ app.get('/api/movements', {
 // ---------- Сотрудники (только руководитель: база не даст менеджеру ничего изменить) ----------
 app.get('/api/users', async (req) =>
   q(req, `SELECT u.id, u.full_name, u.phone, u.role, u.city_id, c.name AS city, u.active, l.login,
-                 u.orders_scope, u.stock_cities, u.perms, u.must_change_password
+                 u.orders_scope, u.stock_cities, u.perms, u.must_change_password, has_twofa(u.id) AS twofa
           FROM users u LEFT JOIN cities c ON c.id = u.city_id LEFT JOIN user_logins l ON l.user_id = u.id
           WHERE is_owner() OR u.id = current_app_user_id()
           ORDER BY u.active DESC, u.full_name`));
@@ -735,6 +790,12 @@ app.post('/api/users/:id/reset-password', async (req) => {
   const password = Array.from({ length: 10 }, () => TEMP_ALPHABET[randomInt(TEMP_ALPHABET.length)]).join('');
   await q(req, 'SELECT reset_password($1, $2)', [(req.params as any).id, password]);
   return { password };
+});
+
+// Сброс 2FA сотруднику (потерян Telegram) — только руководитель (проверяет база)
+app.post('/api/users/:id/2fa-reset', async (req) => {
+  await q(req, 'SELECT twofa_reset($1)', [(req.params as any).id]);
+  return { ok: true };
 });
 
 app.post('/api/users/:id/active', {
@@ -1090,10 +1151,11 @@ app.post('/api/site-info/:kind/:id/delete', async (req) => {
 
 // ---------- Фото или видео слайда (право «Сайт» — проверяет база) ----------
 // Общие настройки сайта: заглушка и Google Tag Manager. Менять может право «Сайт» (проверяет база).
-app.get('/api/site-settings', async (req) => (await q(req, 'SELECT maintenance, gtm_id, updated_at FROM site_settings'))[0]);
+app.get('/api/site-settings', async (req) => (await q(req, 'SELECT maintenance, gtm_id, site_name, updated_at FROM site_settings'))[0]);
 app.post('/api/site-settings', {
   schema: { body: { type: 'object', additionalProperties: false, properties: {
     maintenance: { type: 'boolean' }, gtm_id: { type: ['string', 'null'], maxLength: 5000 },
+    site_name: { type: ['string', 'null'], maxLength: 60 },
   } } },
 }, async (req) => {
   const b = req.body as any;
@@ -1101,6 +1163,7 @@ app.post('/api/site-settings', {
   const vals: unknown[] = [];
   const set = (col: string, v: unknown) => { vals.push(v); sets.push(`${col} = $${vals.length}`); };
   if ('maintenance' in b) set('maintenance', b.maintenance);
+  if ('site_name' in b) set('site_name', b.site_name?.trim() || null);
   // Можно вставить и ID, и весь код из GTM — берём из него ID контейнера
   if ('gtm_id' in b) {
     const raw = b.gtm_id?.trim() || null;
