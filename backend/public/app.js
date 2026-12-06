@@ -214,7 +214,7 @@ function show2fa() {
   onSubmit($('#f2'), async (d) => { await api('/login/2fa', { code: d.code.trim() }); await start(); });
 }
 
-$('#logout').addEventListener('click', async () => { await api('/logout', {}).catch(() => {}); showLogin(); });
+$('#logout').addEventListener('click', async () => { await api('/logout', {}).catch(() => {}); removeDraft(); showLogin(); });
 
 async function start() {
   me = await api('/me');
@@ -255,7 +255,7 @@ function showForcedPassword() {
     <p class="error"></p>
     <button type="submit" class="btn btn-primary">Сохранить и войти</button>
     <button type="button" class="btn" id="f-out">Выйти</button></form>`;
-  $('#f-out').addEventListener('click', async () => { await api('/logout', {}).catch(() => {}); showLogin(); });
+  $('#f-out').addEventListener('click', async () => { await api('/logout', {}).catch(() => {}); removeDraft(); showLogin(); });
   onSubmit($('#f'), async (d) => {
     checkNewPassword(d);
     await api('/me/password', { old_password: d.old_password, new_password: d.new_password });
