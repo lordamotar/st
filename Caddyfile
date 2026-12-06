@@ -1,0 +1,24 @@
+{$DOMAIN} {
+    encode zstd gzip
+
+    @hidden path /.git /.git/* /.env /.env.* /.htaccess /*.sql /*.bak /*.zip /*.tar /*.tar.gz
+    respond @hidden 404
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "camera=(), microphone=(), geolocation=()"
+        -Server
+        -Via
+    }
+    header /crm/* {
+        X-Frame-Options "DENY"
+        Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+    }
+    reverse_proxy 127.0.0.1:3100
+}
+
+www.{$DOMAIN} {
+    redir https://{$DOMAIN}{uri} permanent
+}
