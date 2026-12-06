@@ -22,9 +22,13 @@ if (!SESSION_SECRET || SESSION_SECRET.length < 32) {
 }
 const SESSION_DAYS = 14;
 
-// За nginx/Cloudflare настоящий адрес посетителя — в X-Forwarded-For. TRUST_PROXY: «1» — доверять посреднику,
-// или список адресов посредников. Без этого журнал и блокировка подбора паролей видели бы один адрес у всех.
-const TRUST_PROXY = process.env.TRUST_PROXY === '1' ? 1 : process.env.TRUST_PROXY || false;
+// За nginx/Caddy/Cloudflare настоящий адрес посетителя — в X-Forwarded-For. Без доверия к посреднику журнал
+// и блокировка подбора паролей видели бы один адрес у всех. Значение «1», «true» или «loopback» — посредник
+// на этом же сервере (127.0.0.1/::1). Иначе укажите адрес или подсеть посредника (напр. адрес Cloudflare).
+// Важно: число (hop count) в этой версии Fastify не срабатывает, поэтому «1» трактуем как loopback.
+const TRUST_PROXY = ['1', 'true', 'loopback'].includes(process.env.TRUST_PROXY ?? '')
+  ? 'loopback'
+  : process.env.TRUST_PROXY || false;
 const app = Fastify({ logger: true, trustProxy: TRUST_PROXY });
 await app.register(cookie, { secret: SESSION_SECRET });
 // Программа для сотрудников — /crm/, публичный сайт — всё остальное (src/site)
