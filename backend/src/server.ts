@@ -126,7 +126,7 @@ app.post('/api/login', {
   const { login, password } = req.body as { login: string; password: string };
   const now = Date.now();
   const f = loginFails.get(req.ip);
-  if (f && f.until > now && f.n >= 10) return reply.code(429).send({ error: 'Слишком много попыток. Подождите 15 минут' });
+  if (f && f.until > now && f.n >= 5) return reply.code(429).send({ error: 'Слишком много попыток. Подождите 15 минут' });
 
   const [{ id }] = await withUser(null, async (c) => (await c.query('SELECT check_login($1, $2) AS id', [login, password])).rows);
   await logEvent(id, id ? 'LOGIN' : 'LOGIN_FAILED', req, id ? {} : { login: String(login).slice(0, 60) });
@@ -999,7 +999,7 @@ app.get('/api/security/overview', async (req) => {
     FROM audit_log a LEFT JOIN users u ON u.id = a.app_user_id
     WHERE a.table_name = 'session' AND a.action = 'LOGIN' ORDER BY a.id DESC LIMIT 30`);
   const now = Date.now();
-  const blocked = [...loginFails].filter(([, f]) => f.n >= 10 && f.until > now).map(([ip, f]) => ({ ip, until: new Date(f.until).toISOString(), n: f.n }));
+  const blocked = [...loginFails].filter(([, f]) => f.n >= 5 && f.until > now).map(([ip, f]) => ({ ip, until: new Date(f.until).toISOString(), n: f.n }));
   return { failed, logins, blocked };
 });
 
