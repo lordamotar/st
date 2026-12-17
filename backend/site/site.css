@@ -201,6 +201,7 @@ main > .crumbs { justify-content: flex-start; padding: 24px 0 8px; }
 .card h3 a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .price { font-size: 17px; font-weight: 700; color: var(--ink); }
 .price.big { font-size: clamp(28px, 3vw, 34px); font-weight: 700; margin: 4px 0 20px; letter-spacing: -.01em; }
+.old-price { font-size: .75em; font-weight: 500; color: var(--muted); margin-right: 6px; }
 .stock { font-size: 13px; color: var(--muted); }
 .stock.yes { color: var(--ok); }
 /* Нет фото: контур стола и стула вместо пустого места */

@@ -309,6 +309,8 @@ app.post('/api/orders/:id/approve', async (req) => {
 // Остатки по всем городам + данные для каталога подбора в заказ (категория, цена, цвет, фото)
 app.get('/api/stock', async (req) => q(req, `
   SELECT s.*, p.category_id, v.color_hex, coalesce(v.retail_price, p.retail_price) AS price,
+         (SELECT jsonb_object_agg(c.id, jsonb_build_object('rrp', variant_rrp(v.id, c.id), 'price', variant_city_price(v.id, c.id)))
+          FROM cities c) AS prices,
          coalesce((SELECT i.url FROM product_images i WHERE i.variant_id = v.id ORDER BY i.sort_order, i.id LIMIT 1),
                   (SELECT i.url FROM product_images i WHERE i.product_id = p.id
                    ORDER BY i.variant_id IS NOT NULL, i.sort_order, i.id LIMIT 1)) AS image
@@ -525,6 +527,11 @@ app.get('/api/products/:id', async (req) => {
       FROM product_variants v WHERE v.product_id = $1 ORDER BY v.sort_order, v.id`, [id])).rows;
     product.images = (await c.query(
       'SELECT id, variant_id, url, alt, sort_order FROM product_images WHERE product_id = $1 ORDER BY sort_order, id', [id])).rows;
+    product.city_prices = (await c.query('SELECT city_id, price FROM product_city_prices WHERE product_id = $1', [id])).rows;
+    product.promotions = (await c.query(`
+      SELECT pr.id, pr.name, pr.starts_on, pr.ends_on, pr.discount_pct, pi.sale_price, ${PROMO_STATUS}
+      FROM promotion_items pi JOIN promotions pr ON pr.id = pi.promotion_id
+      WHERE pi.product_id = $1 AND pr.ends_on >= current_date ORDER BY pr.starts_on, pr.id`, [id])).rows;
     return product;
   });
 });
@@ -562,6 +569,101 @@ app.post('/api/products/:id', { schema: { body: { type: 'object', properties: PR
   const rows = await q(req, `UPDATE products SET ${cols.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1 RETURNING id`,
     [(req.params as any).id, ...vals]);
   if (!rows.length) throw httpError(404, 'Товар не найден');
+  return { ok: true };
+});
+
+// РРЦ по городам. Пустая цена — строка удаляется (действует базовая цена). Право «Товары» проверяет и база.
+const PRICE = { type: ['number', 'null'], minimum: 1 };
+const needProductsPerm = async (c: import('pg').PoolClient, msg: string) => {
+  const { rows: [{ ok }] } = await c.query(`SELECT has_perm('products') AS ok`);
+  if (!ok) throw httpError(403, msg);
+};
+app.post('/api/products/:id/prices', {
+  schema: { body: { type: 'object', required: ['items'], additionalProperties: false, properties: {
+    items: { type: 'array', items: { type: 'object', required: ['city_id'], additionalProperties: false, properties: { city_id: int, price: PRICE } } },
+  } } },
+}, async (req) => {
+  const b = req.body as { items: { city_id: number; price?: number | null }[] };
+  const id = (req.params as any).id;
+  await withUser(userId(req), async (c) => {
+    await needProductsPerm(c, 'Менять цены может руководитель или сотрудник с правом «Товары»');
+    if (!(await c.query('SELECT 1 FROM products WHERE id = $1', [id])).rowCount) throw httpError(404, 'Товар не найден');
+    for (const it of b.items) {
+      if (it.price == null) await c.query('DELETE FROM product_city_prices WHERE product_id = $1 AND city_id = $2', [id, it.city_id]);
+      else await c.query(`INSERT INTO product_city_prices (product_id, city_id, price) VALUES ($1, $2, $3)
+                          ON CONFLICT (product_id, city_id) DO UPDATE SET price = EXCLUDED.price`, [id, it.city_id, it.price]);
+    }
+  });
+  resetSiteCache();
+  return { ok: true };
+});
+
+// ---------- Акции: товары, скидка (% от РРЦ или своя цена товара), даты, города ----------
+const PROMO_STATUS = `CASE WHEN NOT pr.active THEN 'off' WHEN current_date < pr.starts_on THEN 'planned'
+                           WHEN current_date > pr.ends_on THEN 'ended' ELSE 'running' END AS status`;
+const PROMO_BODY = {
+  type: 'object', required: ['name', 'starts_on', 'ends_on', 'items'], additionalProperties: false, properties: {
+    name: { type: 'string', minLength: 1, maxLength: 100 },
+    starts_on: { type: 'string', format: 'date' }, ends_on: { type: 'string', format: 'date' },
+    discount_pct: { type: ['number', 'null'], exclusiveMinimum: 0, exclusiveMaximum: 100 },
+    city_ids: { type: 'array', items: int }, active: bool,
+    items: { type: 'array', minItems: 1, items: { type: 'object', required: ['product_id'], additionalProperties: false,
+      properties: { product_id: int, sale_price: PRICE } } },
+  },
+};
+type PromoBody = { name: string; starts_on: string; ends_on: string; discount_pct?: number | null; city_ids?: number[]; active?: boolean;
+  items: { product_id: number; sale_price?: number | null }[] };
+
+app.get('/api/promotions', async (req) => q(req, `
+  SELECT pr.*, ${PROMO_STATUS}, (SELECT count(*) FROM promotion_items i WHERE i.promotion_id = pr.id)::int AS items
+  FROM promotions pr ORDER BY pr.ends_on < current_date, pr.starts_on DESC, pr.id DESC`));
+
+app.get('/api/promotions/:id', async (req) => withUser(userId(req), async (c) => {
+  const id = (req.params as any).id;
+  const { rows: [pr] } = await c.query(`SELECT pr.*, ${PROMO_STATUS} FROM promotions pr WHERE pr.id = $1`, [id]);
+  if (!pr) throw httpError(404, 'Акция не найдена');
+  pr.items = (await c.query(`SELECT i.product_id, i.sale_price, p.name, p.retail_price FROM promotion_items i
+                             JOIN products p ON p.id = i.product_id WHERE i.promotion_id = $1 ORDER BY p.name`, [id])).rows;
+  return pr;
+}));
+
+async function savePromo(req: FastifyRequest, id: number | null) {
+  const b = req.body as PromoBody;
+  if (b.ends_on < b.starts_on) throw httpError(400, 'Дата окончания раньше даты начала');
+  if (b.discount_pct == null && b.items.some((i) => i.sale_price == null)) {
+    throw httpError(400, 'Укажите скидку в % или цену по акции у каждого товара');
+  }
+  const ids = new Set(b.items.map((i) => i.product_id));
+  if (ids.size !== b.items.length) throw httpError(400, 'Товар добавлен в акцию дважды');
+  const vals = [b.name.trim(), b.starts_on, b.ends_on, b.discount_pct ?? null, b.city_ids ?? [], b.active ?? true];
+  const promoId = await withUser(userId(req), async (c) => {
+    await needProductsPerm(c, 'Акции ведёт руководитель или сотрудник с правом «Товары»');
+    let pid = id;
+    if (pid === null) {
+      pid = (await c.query(`INSERT INTO promotions (name, starts_on, ends_on, discount_pct, city_ids, active)
+                            VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`, vals)).rows[0].id;
+    } else {
+      const { rowCount } = await c.query(`UPDATE promotions SET name = $2, starts_on = $3, ends_on = $4, discount_pct = $5, city_ids = $6, active = $7
+                                          WHERE id = $1`, [pid, ...vals]);
+      if (!rowCount) throw httpError(404, 'Акция не найдена');
+      await c.query('DELETE FROM promotion_items WHERE promotion_id = $1', [pid]);
+    }
+    for (const it of b.items) {
+      await c.query('INSERT INTO promotion_items (promotion_id, product_id, sale_price) VALUES ($1, $2, $3)', [pid, it.product_id, it.sale_price ?? null]);
+    }
+    return pid;
+  });
+  resetSiteCache();
+  return { id: promoId };
+}
+app.post('/api/promotions', { schema: { body: PROMO_BODY } }, async (req) => savePromo(req, null));
+app.post('/api/promotions/:id', { schema: { body: PROMO_BODY } }, async (req) => savePromo(req, Number((req.params as any).id)));
+app.post('/api/promotions/:id/delete', async (req) => {
+  await withUser(userId(req), async (c) => {
+    await needProductsPerm(c, 'Акции ведёт руководитель или сотрудник с правом «Товары»');
+    await c.query('DELETE FROM promotions WHERE id = $1', [(req.params as any).id]);
+  });
+  resetSiteCache();
   return { ok: true };
 });
 
@@ -1155,11 +1257,12 @@ app.post('/api/site-info/:kind/:id/delete', async (req) => {
 
 // ---------- Фото или видео слайда (право «Сайт» — проверяет база) ----------
 // Общие настройки сайта: заглушка и Google Tag Manager. Менять может право «Сайт» (проверяет база).
-app.get('/api/site-settings', async (req) => (await q(req, 'SELECT maintenance, gtm_id, site_name, updated_at FROM site_settings'))[0]);
+app.get('/api/site-settings', async (req) => (await q(req, 'SELECT maintenance, gtm_id, site_name, price_city_id, updated_at FROM site_settings'))[0]);
 app.post('/api/site-settings', {
   schema: { body: { type: 'object', additionalProperties: false, properties: {
     maintenance: { type: 'boolean' }, gtm_id: { type: ['string', 'null'], maxLength: 5000 },
     site_name: { type: ['string', 'null'], maxLength: 60 },
+    price_city_id: { type: ['integer', 'null'], minimum: 1 }, // чьи цены показывает сайт
   } } },
 }, async (req) => {
   const b = req.body as any;
@@ -1168,6 +1271,7 @@ app.post('/api/site-settings', {
   const set = (col: string, v: unknown) => { vals.push(v); sets.push(`${col} = $${vals.length}`); };
   if ('maintenance' in b) set('maintenance', b.maintenance);
   if ('site_name' in b) set('site_name', b.site_name?.trim() || null);
+  if ('price_city_id' in b) set('price_city_id', b.price_city_id);
   // Можно вставить и ID, и весь код из GTM — берём из него ID контейнера
   if ('gtm_id' in b) {
     const raw = b.gtm_id?.trim() || null;

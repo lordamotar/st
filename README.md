@@ -48,6 +48,8 @@ docker compose up -d
 - `db/init/23_admin_role.sql`: роль «Администратор» — те же права, что у руководителя.
 - `db/init/24_lead_chats.sql`: заявки с сайта в Telegram — у каждого филиала свой чат.
 - `db/init/25_twofa.sql`: двухфакторный вход сотрудников через Telegram (мягкий режим).
+- `db/init/26_site_name.sql`: название компании в настройках сайта.
+- `db/init/27_city_prices.sql`: РРЦ по городам, акции (скидка на товары на срок), город цен сайта.
 - `backend/`: сервер (`src/`), интерфейс для сотрудников (`public/`), сайт (`src/site/` — страницы, `site/` — стили и скрипт).
 - `.gitignore`: что не попадает в GitHub (пароли `.env`, бэкапы, фото, `node_modules`).
 - `db/examples.sql`: примеры запросов, как с базой будет работать бэкенд.
@@ -90,7 +92,7 @@ COMMIT;
 ## Программа для сотрудников (вход по логину)
 
 1. Установите Node.js 24 или новее. В `.env` заполните `PORT` и `SESSION_SECRET` (см. `.env.example`).
-2. База, созданная до появления `db/init/06_auth.sql` … `25_twofa.sql`, сама их не выполнит. Выполните один раз каждый, по порядку:
+2. База, созданная до появления `db/init/06_auth.sql` … `27_city_prices.sql`, сама их не выполнит. Выполните один раз каждый, по порядку:
    ```
    docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/06_auth.sql
    docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/07_catalog.sql
@@ -112,6 +114,8 @@ COMMIT;
    docker compose exec -T db sh -c 'psql -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/23_admin_role.sql
    docker compose exec -T db sh -c 'psql -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/24_lead_chats.sql
    docker compose exec -T db sh -c 'psql -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/25_twofa.sql
+   docker compose exec -T db sh -c 'psql -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/26_site_name.sql
+   docker compose exec -T db sh -c 'psql -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db/init/27_city_prices.sql
    ```
 3. Вход руководителя задайте в `.env`: `OWNER_LOGIN` и `OWNER_PASSWORD` (от 8 символов). При запуске сервер создаст этот вход,
    если у руководителя ещё нет логина. Потом пароль меняется на странице «Сотрудники», `.env` его уже не перезапишет.

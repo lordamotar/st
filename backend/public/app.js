@@ -364,6 +364,7 @@ const PAGES = {
   products: { group: 'Товары', icon: '🛋', title: 'Товары', render: pageProducts },
   stock: { group: 'Товары', icon: '📦', title: 'Склад', render: pageStock },
   purchases: { group: 'Товары', icon: '🚚', title: 'Закупки', render: pagePurchases, perm: 'purchases' },
+  promotions: { group: 'Товары', icon: '🏷', title: 'Акции', render: pagePromotions },
   reviews: { group: 'Товары', icon: '⭐', title: 'Отзывы', render: pageReviews },
   dashboard: { group: 'Отчёты', icon: '📈', title: 'Дашборд', render: pageDashboard },
   users: { group: 'Настройки', icon: '👥', title: 'Сотрудники', render: pageUsers, owner: true },
@@ -858,7 +859,11 @@ async function openCreate(client = null, draft = null, lead = null) {
         opts(dicts.users.filter((u) => u.role === 'manager' && String(u.city_id) === cityId));
     }
     W.all ??= (await api('/stock')).filter((r) => r.product_active !== false);
-    W.stock = W.all.map((r) => ({ ...r, qty: r.by_city[W.city] ?? 0, retail_price: r.price }));
+    // Цена города продажи (с акцией — цена со скидкой; она же прайс, как в базе), rrp — для зачёркнутой РРЦ
+    W.stock = W.all.map((r) => {
+      const cp = r.prices?.[cityId];
+      return { ...r, qty: r.by_city[W.city] ?? 0, price: cp?.price ?? r.price, retail_price: cp?.price ?? r.price, rrp: cp?.rrp ?? r.price };
+    });
     // Область клиента по умолчанию — область города продажи (если ещё не выбрана и не подставлена из базы)
     const home = dicts.settlements.find((x) => x.name === W.city);
     if (!form.region_id.value && home) {
@@ -914,7 +919,7 @@ async function openCreate(client = null, draft = null, lead = null) {
           <td><b>${esc(s.product)}</b>
             <div>${s.color_hex ? `<span class="color-dot" style="background:${esc(s.color_hex)}"></span>` : ''}${esc(s.variant)}
               · <span class="muted">${esc(s.sku)}</span></div></td>
-          <td class="num"><b>${money(s.price)}</b></td>
+          <td class="num">${s.rrp > s.price ? `<s class="muted">${money(s.rrp)}</s><br>` : ''}<b>${money(s.price)}</b></td>
           ${catCities.map((c) => (c === W.city
             ? `<td class="num city-main"><span class="badge ${s.qty > 0 ? 'badge-green' : 'badge-gray'}">${s.qty}</span></td>`
             : `<td class="num">${s.by_city[c] > 0 ? s.by_city[c] : '<span class="zero">0</span>'}</td>`)).join('')}
@@ -1538,7 +1543,9 @@ async function openProduct(id, tab = 'main') {
 
   const p = await api('/products/' + id);
   const vName = (vid) => p.variants.find((v) => v.id === vid)?.name;
-  const tabs = [['main', 'Основное'], ['variants', `Варианты (${p.variants.length})`], ['photos', `Фото (${p.images.length})`]];
+  const tabs = [['main', 'Основное'], ['variants', `Варианты (${p.variants.length})`], ['prices', `Цены по городам${p.promotions.some((x) => x.status === 'running') ? ' 🏷' : ''}`],
+    ['photos', `Фото (${p.images.length})`]];
+  const priceLock = can('products') ? '' : 'disabled';
   const m = openModal(`${modalHead(`${esc(p.name)} ${p.active ? '' : badgeOf('Снят с продажи', 'red')}`)}
     <div class="modal-body">
       <div class="card-tabs" style="margin-bottom:16px">${tabs.map(([k, t]) => `<button class="card-tab ${k === tab ? 'active' : ''}" data-tab="${k}">${t}</button>`).join('')}</div>
@@ -1569,6 +1576,25 @@ async function openProduct(id, tab = 'main') {
         <p class="muted">Пустая цена — берётся цена товара. ${isOwner() ? 'Закуп сохраняется с сегодняшней даты, старые продажи не пересчитываются.' : ''}</p>
       </div>
 
+      <form id="pp" data-panel="prices" autocomplete="off" ${tab === 'prices' ? '' : 'hidden'}>
+        <div class="table-wrap"><table><thead><tr><th>Город</th><th>РРЦ, ₸</th></tr></thead><tbody>
+          ${dicts.cities.map((c) => {
+            const cp = p.city_prices.find((x) => x.city_id === c.id) ?? {};
+            return `<tr data-city="${c.id}"><td>${esc(c.name)}</td>
+              <td><input class="cp-price" type="number" min="1" value="${esc(cp.price)}" placeholder="${fmt(p.retail_price)}" style="width:120px" ${priceLock}></td></tr>`;
+          }).join('')}
+        </tbody></table></div>
+        <p class="muted">Пустая РРЦ — базовая цена товара (${money(p.retail_price)}). Варианты со своей ценой цену города не получают.
+          Сайт показывает цены города, выбранного в «Сайт → Общие».${priceLock ? ' Меняет руководитель или сотрудник с правом «Товары».' : ''}</p>
+        <p class="error"></p>
+        ${priceLock ? '' : '<div class="modal-footer" style="padding:14px 0 0"><button type="submit" class="btn btn-primary">💾 Сохранить цены</button></div>'}
+        <h4 style="margin:18px 0 8px">Акции с этим товаром</h4>
+        ${p.promotions.length ? table([{ t: 'Акция', v: (x) => esc(x.name) }, { t: 'Сроки', v: (x) => `${dateRu(x.starts_on)} — ${dateRu(x.ends_on)}` },
+          { t: 'Скидка', v: (x) => (x.sale_price ? money(x.sale_price) : `−${x.discount_pct}%`) }, { t: 'Статус', v: (x) => promoBadge(x.status) }], p.promotions)
+          : '<p class="muted">Товар не участвует в акциях.</p>'}
+        <p class="muted"><a href="#promotions">🏷 Все акции</a></p>
+      </form>
+
       <div data-panel="photos" ${tab === 'photos' ? '' : 'hidden'}>
         <div class="filters">
           <input type="file" id="ph-file" accept="image/jpeg,image/png,image/webp" multiple>
@@ -1597,6 +1623,13 @@ async function openProduct(id, tab = 'main') {
   onSubmit($('#pf', m), async () => {
     await api('/products/' + id, readProduct($('#pf', m)));
     await again('main', 'Карточка сохранена');
+  });
+
+  onSubmit($('#pp', m), async () => {
+    const num = (el) => (el.value.trim() ? Number(el.value) : null);
+    const items = $$('[data-city]', $('#pp', m)).map((tr) => ({ city_id: Number(tr.dataset.city), price: num($('.cp-price', tr)) }));
+    await api(`/products/${id}/prices`, { items });
+    await again('prices', 'Цены сохранены');
   });
 
   $$('[data-save]', m).forEach((b) => b.addEventListener('click', async () => {
@@ -2678,6 +2711,96 @@ async function pageBranches() {
     reload, 'name'));
 }
 
+// ================= Акции: товары со скидкой на срок =================
+const PROMO_STATUS = { planned: ['Запланирована', 'blue'], running: ['Идёт', 'green'], ended: ['Закончилась', 'gray'], off: ['Выключена', 'gray'] };
+const promoBadge = (s) => badgeOf(...PROMO_STATUS[s]);
+const promoCities = (ids) => (ids.length ? ids.map((id) => esc(dicts.cities.find((c) => c.id === id)?.name ?? '#' + id)).join(', ') : 'Все города');
+
+async function pagePromotions() {
+  const rows = await api('/promotions');
+  main.innerHTML = `
+    <div class="header"><h1>🏷 Акции</h1>
+      <div class="header-right">${can('products') ? '<button class="btn btn-primary btn-sm" id="pr-new">➕ Новая акция</button>' : ''}</div></div>
+    <div class="table-wrap">${table([
+      { t: 'Акция', v: (r) => `<b>${esc(r.name)}</b>` }, { t: 'Сроки', v: (r) => `${dateRu(r.starts_on)} — ${dateRu(r.ends_on)}` },
+      { t: 'Скидка', v: (r) => (r.discount_pct ? `−${r.discount_pct}%` : 'своя цена') }, { t: 'Товаров', num: true, v: (r) => r.items },
+      { t: 'Города', v: (r) => promoCities(r.city_ids) }, { t: 'Статус', v: (r) => promoBadge(r.status) },
+    ], rows, (r) => `class="click" data-id="${r.id}"`)}</div>
+    <p class="muted">Цена по акции действует в заказах выбранных городов и на сайте (РРЦ зачёркнута). Если товар в нескольких идущих акциях — берётся самая низкая цена.
+      Своя цена товара важнее процента акции.${can('products') ? '' : ' Акции ведёт руководитель или сотрудник с правом «Товары».'}</p>`;
+  $('tr[data-id]', main).forEach((tr) => tr.addEventListener('click', () => openPromotion(Number(tr.dataset.id))));
+  $('#pr-new')?.addEventListener('click', () => openPromotion(null));
+}
+
+async function openPromotion(id) {
+  const today = new Date().toLocaleDateString('sv-SE');
+  const [pr, products] = await Promise.all([
+    id ? api('/promotions/' + id) : { name: '', starts_on: today, ends_on: today, discount_pct: null, city_ids: [], active: true, items: [] },
+    api('/products'),
+  ]);
+  const lock = can('products') ? '' : 'disabled';
+  const items = pr.items.map((i) => ({ ...i }));
+  const m = openModal(`${modalHead(id ? `🏷 ${esc(pr.name)} ${promoBadge(pr.status)}` : '🏷 Новая акция')}
+    <form class="modal-body" id="prf" autocomplete="off">
+      <label class="field"><span>Название *</span><input name="name" maxlength="100" required value="${esc(pr.name)}" placeholder="Напр.: Новогодняя распродажа" ${lock}></label>
+      <div class="row-checks">
+        <label class="field"><span>Начало *</span><input name="starts_on" type="date" required value="${esc(pr.starts_on)}" ${lock}></label>
+        <label class="field"><span>Окончание *</span><input name="ends_on" type="date" required value="${esc(pr.ends_on)}" ${lock}></label>
+        <label class="field"><span>Скидка от РРЦ, %</span><input name="discount_pct" type="number" min="0.1" max="99.9" step="0.1" value="${esc(pr.discount_pct)}" style="width:100px" ${lock}></label>
+      </div>
+      <div class="row-checks"><b>Города:</b>
+        ${dicts.cities.map((c) => `<label><input type="checkbox" class="pr-city" value="${c.id}" ${pr.city_ids.includes(c.id) ? 'checked' : ''} ${lock}> ${esc(c.name)}</label>`).join('')}
+        <span class="muted">ни один не отмечен — во всех</span></div>
+      <div class="row-checks"><label><input type="checkbox" name="active" ${pr.active ? 'checked' : ''} ${lock}> Действует (снимите, чтобы остановить досрочно)</label></div>
+      <h4 style="margin:14px 0 8px">Товары</h4>
+      <div class="table-wrap" id="pr-items"></div>
+      ${lock ? '' : `<div class="filters"><select id="pr-add">${opts(products.filter((p) => p.active), 'Добавить товар…')}</select></div>`}
+      <p class="muted">Цена по акции — своя цена товара или РРЦ минус процент акции. Пустая цена — действует процент.</p>
+      <p class="error"></p>
+      ${lock ? '' : `<div class="modal-footer" style="padding:14px 0 0">
+        ${id ? '<button type="button" class="btn" id="pr-del" style="color:var(--red)">🗑 Удалить</button>' : ''}
+        <button type="submit" class="btn btn-primary">💾 Сохранить</button></div>`}
+    </form>`);
+  const renderItems = () => {
+    $('#pr-items', m).innerHTML = table([
+      { t: 'Товар', v: (i) => esc(i.name) }, { t: 'РРЦ', num: true, v: (i) => money(i.retail_price) },
+      { t: 'Цена по акции, ₸', v: (i) => `<input class="pr-price" data-pid="${i.product_id}" type="number" min="1" value="${esc(i.sale_price)}" style="width:120px" ${lock}>` },
+      { t: '', v: (i) => (lock ? '' : `<button type="button" class="link" style="color:var(--red)" data-rm="${i.product_id}">✕</button>`) },
+    ], items);
+    $('.pr-price', m).forEach((el) => el.addEventListener('input', () => {
+      items.find((i) => i.product_id === Number(el.dataset.pid)).sale_price = el.value.trim() ? Number(el.value) : null;
+    }));
+    $('[data-rm]', m).forEach((b) => b.addEventListener('click', () => {
+      items.splice(items.findIndex((i) => i.product_id === Number(b.dataset.rm)), 1);
+      renderItems();
+    }));
+  };
+  renderItems();
+  $('#pr-add', m)?.addEventListener('change', (e) => {
+    const p = products.find((x) => x.id === Number(e.target.value));
+    if (p && !items.some((i) => i.product_id === p.id)) items.push({ product_id: p.id, name: p.name, retail_price: p.retail_price, sale_price: null });
+    e.target.value = '';
+    renderItems();
+  });
+  const done = (msg) => { toast(msg, 'success'); closeModal(); if (location.hash === '#promotions') route(); };
+  onSubmit($('#prf', m), async (d) => {
+    if (!items.length) throw new Error('Добавьте хотя бы один товар');
+    await api(id ? '/promotions/' + id : '/promotions', {
+      name: d.name.trim(), starts_on: d.starts_on, ends_on: d.ends_on,
+      discount_pct: d.discount_pct.trim() ? Number(d.discount_pct) : null,
+      city_ids: $('.pr-city', m).filter((x) => x.checked).map((x) => Number(x.value)), active: d.active === 'on',
+      items: items.map((i) => ({ product_id: i.product_id, sale_price: i.sale_price ?? null })),
+    });
+    done('Акция сохранена');
+  });
+  $('#pr-del', m)?.addEventListener('click', async (e) => {
+    const b = e.currentTarget;
+    if (!b.dataset.sure) { b.dataset.sure = '1'; b.textContent = 'Удалить?'; return; }
+    await api(`/promotions/${id}/delete`, {});
+    done('Акция удалена');
+  });
+}
+
 // ================= Сайт: страницы, вопросы-ответы, тексты категорий =================
 let siteKind = 'general';
 const PAGE_FIELDS = [
@@ -2725,6 +2848,15 @@ async function pageSiteGeneral() {
       <p class="error"></p>
       <button type="submit" class="btn btn-primary btn-sm">💾 Сохранить</button>
     </form>
+    <form id="pcity" class="site-card" autocomplete="off">
+      <h3>🏷 Цены на сайте</h3>
+      <label class="field"><span>Показывать цены города</span>
+        <select name="price_city_id">${opts(dicts.cities, 'Базовые цены товаров')}</select></label>
+      <p class="muted">Все страницы сайта покажут РРЦ этого города, а у товаров с включённой «Акцией» — цену со скидкой и зачёркнутую РРЦ.
+        Цены городов задаются в карточке товара, вкладка «Цены по городам». Если цены города у товара нет — показывается базовая.</p>
+      <p class="error"></p>
+      <button type="submit" class="btn btn-primary btn-sm">💾 Сохранить</button>
+    </form>
     <div class="site-card">
       <h3>🚧 Заглушка сайта ${s.maintenance ? badgeOf('Включена', 'red') : badgeOf('Выключена', 'gray')}</h3>
       <div class="perm-checks"><label><input type="checkbox" id="maint" ${s.maintenance ? 'checked' : ''}> <b>Показывать «Ведутся технические работы»</b>
@@ -2746,6 +2878,15 @@ async function pageSiteGeneral() {
     try {
       await api('/site-settings', { site_name: f.site_name.value.trim() || null });
       me = await api('/me'); applyBrandCrm(); toast('Сохранено', 'success'); await pageSiteGeneral();
+    } catch (x) { showError(x, $('.error', f)); }
+  });
+  $('#pcity').price_city_id.value = s.price_city_id ?? '';
+  $('#pcity').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try {
+      await api('/site-settings', { price_city_id: f.price_city_id.value ? Number(f.price_city_id.value) : null });
+      toast('Сохранено', 'success'); await pageSiteGeneral();
     } catch (x) { showError(x, $('.error', f)); }
   });
   $('#maint').addEventListener('change', async (e) => {

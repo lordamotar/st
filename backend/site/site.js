@@ -30,7 +30,9 @@
   const mainImg = $('#main-img');
   document.querySelectorAll('input[name=variant]').forEach((r) => r.addEventListener('change', () => {
     const v = vars.find((x) => String(x.id) === r.value);
-    $('#price').textContent = v.price;
+    $('#price-now').textContent = v.price;
+    $('#price-old').textContent = v.old ?? ''; // зачёркнутая РРЦ — только у цвета с акцией
+    $('#price-old').hidden = !v.old;
     $('#sku').textContent = v.sku;
     $('#stock').textContent = v.stock; // наличие или предзаказ — текст готовит сервер
     $('#stock').classList.toggle('pre', v.pre);

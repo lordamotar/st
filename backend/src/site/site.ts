@@ -267,7 +267,7 @@ function card(p: Row, l: Lang, d: Data, i = 9) {
       ${preorder ? `<span class="badge pre">🕒 ${t.preorder}</span>` : ''}<span class="card-more">${t.details}</span></a>
     <div class="card-body">
       <h3><a href="${U.product(l, p)}">${esc(prodName(p, l))}</a></h3>
-      <b class="price">${priceText(p, l)}</b>
+      <b class="price">${p.old_price_from ? `<s class="old-price">${money(p.old_price_from)}</s> ` : ''}${priceText(p, l)}</b>
       ${preorder ? '' : `<span class="stock ${cities.length ? 'yes' : ''}">${cities.length ? `${t.inStock}: ${esc(cities.join(', '))}` : t.onOrder}</span>`}
     </div></article>`;
 }
@@ -574,7 +574,7 @@ function pageProduct(l: Lang, d: Data, p: Row, reviewSent = false) {
   ];
   const related = d.products.filter((x) => x.category_slug === p.category_slug && x.slug !== p.slug).slice(0, 4);
   const variantsJson = JSON.stringify(p.variants.map((v: Row) => ({
-    id: v.id, sku: v.sku, price: money(v.price),
+    id: v.id, sku: v.sku, price: money(v.price), old: v.old_price ? money(v.old_price) : null,
     img: imgs.find((i) => i.variant_id === v.id)?.url ?? null, stock: stockLine(v), pre: isPre(p, v.city_ids),
   }))).replace(/</g, '\\u003c');
 
@@ -588,7 +588,8 @@ function pageProduct(l: Lang, d: Data, p: Row, reviewSent = false) {
       ${cat ? `<a class="eyebrow" href="${U.cat(l, cat.slug)}">${esc(catName(cat, l))}</a>` : ''}
       <h1>${esc(name)}</h1>
       ${short ? `<p class="lead-text">${esc(short)}</p>` : ''}
-      <p class="price big" id="price">${money(v0.price)}</p>
+      <p class="price big" id="price"><s class="old-price" id="price-old" ${v0.old_price ? '' : 'hidden'}>${v0.old_price ? money(v0.old_price) : ''}</s>
+        <span id="price-now">${money(v0.price)}</span></p>
       ${p.variants.length > 1 ? `<fieldset class="swatches"><legend>${t.color}</legend>${p.variants.map((v: Row) => `
         <label class="swatch" title="${esc(loc(l, v.name, v.name_kk))}"><input type="radio" name="variant" value="${v.id}" ${v.id === v0.id ? 'checked' : ''}>
           <span style="--c:${esc(v.color_hex ?? '#ccc')}"></span>${esc(loc(l, v.name, v.name_kk))}</label>`).join('')}</fieldset>` : ''}
