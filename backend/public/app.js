@@ -1590,7 +1590,7 @@ async function openProduct(id, tab = 'main') {
         ${priceLock ? '' : '<div class="modal-footer" style="padding:14px 0 0"><button type="submit" class="btn btn-primary">💾 Сохранить цены</button></div>'}
         <h4 style="margin:18px 0 8px">Акции с этим товаром</h4>
         ${p.promotions.length ? table([{ t: 'Акция', v: (x) => esc(x.name) }, { t: 'Сроки', v: (x) => `${dateRu(x.starts_on)} — ${dateRu(x.ends_on)}` },
-          { t: 'Скидка', v: (x) => (x.sale_price ? money(x.sale_price) : `−${x.discount_pct}%`) }, { t: 'Статус', v: (x) => promoBadge(x.status) }], p.promotions)
+          { t: 'Скидка', v: (x) => (x.sale_price ? money(x.sale_price) : `−${Number(x.discount_pct)}%`) }, { t: 'Статус', v: (x) => promoBadge(x.status) }], p.promotions)
           : '<p class="muted">Товар не участвует в акциях.</p>'}
         <p class="muted"><a href="#promotions">🏷 Все акции</a></p>
       </form>
@@ -2723,12 +2723,12 @@ async function pagePromotions() {
       <div class="header-right">${can('products') ? '<button class="btn btn-primary btn-sm" id="pr-new">➕ Новая акция</button>' : ''}</div></div>
     <div class="table-wrap">${table([
       { t: 'Акция', v: (r) => `<b>${esc(r.name)}</b>` }, { t: 'Сроки', v: (r) => `${dateRu(r.starts_on)} — ${dateRu(r.ends_on)}` },
-      { t: 'Скидка', v: (r) => (r.discount_pct ? `−${r.discount_pct}%` : 'своя цена') }, { t: 'Товаров', num: true, v: (r) => r.items },
+      { t: 'Скидка', v: (r) => (r.discount_pct ? `−${Number(r.discount_pct)}%` : 'своя цена') }, { t: 'Товаров', num: true, v: (r) => r.items },
       { t: 'Города', v: (r) => promoCities(r.city_ids) }, { t: 'Статус', v: (r) => promoBadge(r.status) },
     ], rows, (r) => `class="click" data-id="${r.id}"`)}</div>
     <p class="muted">Цена по акции действует в заказах выбранных городов и на сайте (РРЦ зачёркнута). Если товар в нескольких идущих акциях — берётся самая низкая цена.
       Своя цена товара важнее процента акции.${can('products') ? '' : ' Акции ведёт руководитель или сотрудник с правом «Товары».'}</p>`;
-  $('tr[data-id]', main).forEach((tr) => tr.addEventListener('click', () => openPromotion(Number(tr.dataset.id))));
+  $$('tr[data-id]', main).forEach((tr) => tr.addEventListener('click', () => openPromotion(Number(tr.dataset.id))));
   $('#pr-new')?.addEventListener('click', () => openPromotion(null));
 }
 
@@ -2767,10 +2767,10 @@ async function openPromotion(id) {
       { t: 'Цена по акции, ₸', v: (i) => `<input class="pr-price" data-pid="${i.product_id}" type="number" min="1" value="${esc(i.sale_price)}" style="width:120px" ${lock}>` },
       { t: '', v: (i) => (lock ? '' : `<button type="button" class="link" style="color:var(--red)" data-rm="${i.product_id}">✕</button>`) },
     ], items);
-    $('.pr-price', m).forEach((el) => el.addEventListener('input', () => {
+    $$('.pr-price', m).forEach((el) => el.addEventListener('input', () => {
       items.find((i) => i.product_id === Number(el.dataset.pid)).sale_price = el.value.trim() ? Number(el.value) : null;
     }));
-    $('[data-rm]', m).forEach((b) => b.addEventListener('click', () => {
+    $$('[data-rm]', m).forEach((b) => b.addEventListener('click', () => {
       items.splice(items.findIndex((i) => i.product_id === Number(b.dataset.rm)), 1);
       renderItems();
     }));
@@ -2788,7 +2788,7 @@ async function openPromotion(id) {
     await api(id ? '/promotions/' + id : '/promotions', {
       name: d.name.trim(), starts_on: d.starts_on, ends_on: d.ends_on,
       discount_pct: d.discount_pct.trim() ? Number(d.discount_pct) : null,
-      city_ids: $('.pr-city', m).filter((x) => x.checked).map((x) => Number(x.value)), active: d.active === 'on',
+      city_ids: $$('.pr-city', m).filter((x) => x.checked).map((x) => Number(x.value)), active: d.active === 'on',
       items: items.map((i) => ({ product_id: i.product_id, sale_price: i.sale_price ?? null })),
     });
     done('Акция сохранена');
