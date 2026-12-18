@@ -512,6 +512,7 @@ app.get('/api/products', async (req) => q(req, `
   SELECT p.id, p.name, p.slug, p.category_id, c.name AS category, p.retail_price, p.published, p.active, p.preorder,
          (SELECT count(*) FROM product_variants v WHERE v.product_id = p.id AND v.active)::int AS variants,
          (SELECT i.url FROM product_images i WHERE i.product_id = p.id ORDER BY i.sort_order, i.id LIMIT 1) AS image,
+         (coalesce(p.short_description, '') <> '' OR coalesce(p.description, '') <> '') AS has_text,
          (SELECT coalesce(sum(m.qty), 0) FROM stock_movements m JOIN product_variants v ON v.id = m.variant_id
           WHERE v.product_id = p.id)::int AS stock
   FROM products p JOIN categories c ON c.id = p.category_id

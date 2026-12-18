@@ -362,8 +362,8 @@ const PAGES = {
   leads: { group: 'Продажи', icon: '📥', title: 'Заявки', render: pageLeads },
   clients: { group: 'Продажи', icon: '👤', title: 'Клиенты', render: pageClients },
   products: { group: 'Товары', icon: '🛋', title: 'Товары', render: pageProducts },
-  stock: { group: 'Товары', icon: '📦', title: 'Склад', render: pageStock },
   purchases: { group: 'Товары', icon: '🚚', title: 'Закупки', render: pagePurchases, perm: 'purchases' },
+  stock: { group: 'Товары', icon: '📦', title: 'Склад', render: pageStock },
   promotions: { group: 'Товары', icon: '🏷', title: 'Акции', render: pagePromotions },
   reviews: { group: 'Товары', icon: '⭐', title: 'Отзывы', render: pageReviews },
   dashboard: { group: 'Отчёты', icon: '📈', title: 'Дашборд', render: pageDashboard },
@@ -1357,6 +1357,9 @@ const slugify = (s) => [...s.toLowerCase()].map((c) => TR[c] ?? c).join('').repl
 const thumb = (url) => (url ? `<img class="thumb" src="${esc(url)}" alt="">` : '<span class="thumb">🛋</span>');
 let reloadProducts = null; // перерисовать список после правки в карточке
 
+// Готов к сайту: есть фото, описание (краткое или полное) и отмечено «Показывать на сайте»
+const siteReady = (r) => r.published && !!r.image && r.has_text;
+
 async function pageProducts() {
   const rows = await api('/products');
   main.innerHTML = `
@@ -1368,7 +1371,7 @@ async function pageProducts() {
     <div class="filters">
       <input id="p-search" placeholder="Поиск (название, адрес)..." style="width:260px" value="${esc(P.search)}">
       <select id="p-category">${opts(dicts.categories, 'Категория: Все')}</select>
-      <select id="p-status">${opts([{ id: 'site', name: 'На сайте' }, { id: 'hidden', name: 'Скрыт с сайта' }, { id: 'off', name: 'Снят с продажи' }], 'Статус: Все')}</select>
+      <select id="p-status">${opts([{ id: 'site', name: 'На сайте' }, { id: 'hidden', name: 'Скрыт с сайта' }, { id: 'off', name: 'Снят с продажи' }, { id: 'notready', name: 'Не готов к сайту' }], 'Статус: Все')}</select>
     </div>
     <div class="table-wrap" id="p-table"></div>`;
   $('#p-category').value = P.category;
@@ -1377,13 +1380,15 @@ async function pageProducts() {
     const s = P.search.trim().toLowerCase();
     const list = rows.filter((r) => (!s || `${r.name} ${r.slug}`.toLowerCase().includes(s)) &&
       (!P.category || String(r.category_id) === P.category) &&
-      (!P.status || (P.status === 'off' ? !r.active : r.active && (P.status === 'site') === r.published)));
+      (!P.status || (P.status === 'off' ? !r.active : P.status === 'notready' ? r.active && !siteReady(r)
+        : r.active && (P.status === 'site') === r.published)));
     $('#p-table').innerHTML = table([
       { t: 'Фото', v: (r) => thumb(r.image) },
       { t: 'Название', v: (r) => `<b>${esc(r.name)}</b><div class="muted">/${esc(r.slug)}</div>` },
       { t: 'Категория', v: (r) => esc(r.category) }, { t: 'Цена', num: true, v: (r) => money(r.retail_price) },
       { t: 'Вариантов', num: true, v: (r) => r.variants }, { t: 'Остаток', num: true, v: (r) => (r.stock > 0 ? r.stock : `<span class="zero">0</span>`) },
       { t: 'Статус', v: (r) => (!r.active ? badgeOf('Снят с продажи', 'red') : r.published ? badgeOf('На сайте', 'green') : badgeOf('Скрыт с сайта', 'gray'))
+        + (r.active && !r.image ? ' ' + badgeOf('Нет фото', 'gray') : '') + (r.active && !r.has_text ? ' ' + badgeOf('Нет описания', 'gray') : '')
         + (r.active && r.preorder !== 'off' ? ' ' + badgeOf(r.preorder === 'always' ? '🕒 Предзаказ' : '🕒 Предзаказ, когда нет', 'yellow') : '') },
     ], list, (r) => `class="click" data-id="${r.id}"`);
     $$('#p-table tr[data-id]').forEach((tr) => tr.addEventListener('click', () => openProduct(Number(tr.dataset.id))));
@@ -1548,6 +1553,10 @@ async function openProduct(id, tab = 'main') {
   const priceLock = can('products') ? '' : 'disabled';
   const m = openModal(`${modalHead(`${esc(p.name)} ${p.active ? '' : badgeOf('Снят с продажи', 'red')}`)}
     <div class="modal-body">
+      ${p.active ? `<div class="row-checks" style="margin-bottom:12px"><b>Сайт:</b>
+        ${[[p.images.length, `Фото (${p.images.length})`], [p.short_description || p.description, 'Описание'], [p.published, 'Показывать на сайте']]
+          .map(([ok, t]) => `<span>${ok ? '✅' : '❌'} ${t}</span>`).join('')}
+        ${p.published ? '' : '<button type="button" class="btn btn-primary btn-sm" id="p-publish">🌐 Опубликовать</button>'}</div>` : ''}
       <div class="card-tabs" style="margin-bottom:16px">${tabs.map(([k, t]) => `<button class="card-tab ${k === tab ? 'active' : ''}" data-tab="${k}">${t}</button>`).join('')}</div>
 
       <form id="pf" data-panel="main" autocomplete="off" ${tab === 'main' ? '' : 'hidden'}>
@@ -1619,6 +1628,10 @@ async function openProduct(id, tab = 'main') {
     $$('[data-panel]', m).forEach((x) => { x.hidden = x.dataset.panel !== b.dataset.tab; });
   }));
   const again = (t, msg) => { toast(msg, 'success'); reloadProducts?.(); return openProduct(id, t); };
+
+  $('#p-publish', m)?.addEventListener('click', async () => {
+    try { await api('/products/' + id, { published: true }); await again(tab, 'Товар опубликован на сайте'); } catch (x) { showError(x); }
+  });
 
   onSubmit($('#pf', m), async () => {
     await api('/products/' + id, readProduct($('#pf', m)));
