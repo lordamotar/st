@@ -1363,7 +1363,7 @@ async function pageProducts() {
     <div class="header">
       ${can('products') ? `<button class="btn btn-primary btn-sm" id="p-new">➕ Новый товар</button>
       <button class="btn btn-sm" id="p-cat">📁 Новая категория</button>` : '<h1>🛋 Товары</h1>'}
-      <div class="header-right">Товаров: ${rows.length}. Поступление на склад — в разделе «📦 Склад»</div>
+      <div class="header-right">Товаров: ${rows.length}. Поступление на склад — в разделе «🚚 Закупки»</div>
     </div>
     <div class="filters">
       <input id="p-search" placeholder="Поиск (название, адрес)..." style="width:260px" value="${esc(P.search)}">
@@ -2020,10 +2020,24 @@ async function openPurchase(id) {
       <div class="table-wrap"><table class="pu-lines"><thead><tr><th>Товар</th><th class="num">Закуп, ₸</th>
         ${cities.map((c) => `<th class="num">${esc(c.name)}, шт</th>`).join('')}<th class="num">Всего</th><th class="num">Сумма</th><th></th></tr></thead>
         <tbody id="pu-items"></tbody>
-        <tfoot><tr><td colspan="${cities.length + 2}"><button type="button" class="btn btn-sm" id="pu-add">➕ Товар</button></td>
+        <tfoot><tr><td colspan="${cities.length + 2}"><button type="button" class="btn btn-sm" id="pu-add">➕ Товар</button>
+          ${can('products') ? '<button type="button" class="btn btn-sm" id="pu-newp">🆕 Новый товар, которого нет в списке</button>' : ''}</td>
           <td class="num"><b id="pu-qty">0</b></td><td class="num"><b id="pu-sum">0 ₸</b></td><td></td></tr></tfoot></table></div>
       <p class="muted">Количество пишите в колонку того города, куда товар поедет — отдельное перемещение не нужно. Цена закупа подставляется последняя известная;
-        при проведении она станет ценой закупа товара с даты накладной. Нет товара в списке? Заведите его в «🛋 Товары».</p>
+        при проведении она станет ценой закупа товара с даты накладной.${can('products') ? ' Нет товара в списке? Нажмите «🆕 Новый товар».' : ' Нет товара в списке? Его заводит сотрудник с правом «Товары».'}</p>
+      <div id="pu-np" class="site-card" hidden>
+        <h3>🆕 Новый товар</h3>
+        <div class="form-grid">
+          <label class="field"><span>Название *</span><input class="np-name" placeholder="Стол обеденный Oslo"></label>
+          <label class="field"><span>Категория *</span><select class="np-cat">${opts(dicts.categories)}</select></label>
+          <label class="field"><span>Цена (РРЦ), ₸ *</span><input class="np-price" type="number" min="1"></label>
+          <label class="field"><span>Артикул *</span><input class="np-sku" placeholder="OSLO-WHT"></label>
+        </div>
+        <p class="muted">Товар появится в приходе и будет скрыт с сайта. Фото, описание, другие цвета и публикация — потом в «🛋 Товары».</p>
+        <p class="error np-error"></p>
+        <button type="button" class="btn btn-primary btn-sm" id="np-save">💾 Создать и добавить в приход</button>
+        <button type="button" class="btn btn-sm" id="np-cancel">Отмена</button>
+      </div>
       <p class="error"></p></div>
     <div class="modal-footer">
       <button type="button" class="btn" data-close>Закрыть</button>
@@ -2070,6 +2084,31 @@ async function openPurchase(id) {
   recalc();
   body.addEventListener('input', recalc);
   $('#pu-add', m).addEventListener('click', () => addLine());
+  // Новый товар прямо из прихода: короткая карточка (скрыта с сайта) + первый вариант «Стандарт», сразу строкой в приход
+  const np = $('#pu-np', m);
+  $('#pu-newp', m)?.addEventListener('click', () => { np.hidden = false; $('.np-name', np).focus(); });
+  $('#np-cancel', m)?.addEventListener('click', () => { np.hidden = true; });
+  $('#np-save', m)?.addEventListener('click', async () => {
+    const err = $('.np-error', np);
+    err.textContent = '';
+    const name = $('.np-name', np).value.trim(), sku = $('.np-sku', np).value.trim(), price = Number($('.np-price', np).value);
+    try {
+      if (!name || !sku || !(price > 0)) throw new Error('Заполните название, цену и артикул');
+      $('#np-save', m).disabled = true;
+      const { id: newId } = await api('/products', { name, slug: slugify(name), category_id: Number($('.np-cat', np).value), retail_price: price,
+        variants: [{ sku, name: 'Стандарт' }] });
+      const v = (await api('/products/' + newId)).variants[0];
+      variants.push({ variant_id: v.id, product: name, variant: v.name, sku: v.sku });
+      [...body.rows].find((tr) => !$('.pu-v', tr).value && !$$('.pu-q', tr).some((i) => i.value))?.remove();
+      addLine(v.id);
+      recalc();
+      $$('input', np).forEach((i) => { i.value = ''; });
+      np.hidden = true;
+      toast(`Товар «${name}» создан и добавлен в приход. Фото и публикация — в «🛋 Товары»`, 'success');
+    } catch (x) { showError(x, err); } finally { $('#np-save', m).disabled = false; }
+  });
+  // Enter в полях нового товара создаёт товар, а не отправляет весь приход
+  np.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#np-save', m)?.click(); } });
   $('#pu-drop', m)?.addEventListener('click', async () => {
     const reason = prompt('Причина отмены прихода:');
     if (!reason?.trim()) return;
