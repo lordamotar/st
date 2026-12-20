@@ -2551,11 +2551,13 @@ async function pageRefs() {
       <div class="header-right"><div class="tabs">${REF_KINDS.map(([k, t]) =>
         `<button class="tab ${k === refKind ? 'active' : ''}" data-kind="${k}">${t}</button>`).join('')}</div></div></div>
     <form class="filters" id="ref-add" autocomplete="off">
+      ${refKind === 'client_cities' ? `<select name="region_id">${opts(dicts.regions, '— область —')}</select>` : ''}
       <input name="name" placeholder="Добавить в «${title}»…" style="flex:1;min-width:240px">
       <button type="submit" class="btn btn-primary btn-sm">➕ Добавить</button><span class="error"></span>
     </form>
     <div class="table-wrap">${table([
       { t: 'Название', v: (r) => `<input class="ref-name" value="${esc(r.name)}" style="width:100%;max-width:380px">` },
+      ...(refKind === 'client_cities' ? [{ t: 'Область', v: (r) => esc(dicts.regions.find((x) => x.id === r.region_id)?.name ?? '— нет —') }] : []),
       { t: 'Статус', v: (r) => (r.active ? badgeOf('Используется', 'green') : badgeOf('Скрыт', 'gray')) },
       { t: '', v: (r) => `<button class="btn btn-sm" data-save="${r.id}">💾 Сохранить</button>
           <button class="btn btn-sm" data-toggle="${r.id}">${r.active ? '🙈 Скрыть' : '👁 Вернуть'}</button>` },
@@ -2567,7 +2569,8 @@ async function pageRefs() {
   $$('[data-kind]').forEach((b) => b.addEventListener('click', () => { refKind = b.dataset.kind; pageRefs().catch((x) => showError(x)); }));
   onSubmit($('#ref-add'), async (d) => {
     if (!d.name.trim()) throw new Error('Введите название');
-    await api('/refs/' + refKind, { name: d.name });
+    if (refKind === 'client_cities' && !d.region_id) throw new Error('Выберите область');
+    await api('/refs/' + refKind, { name: d.name, region_id: d.region_id ? Number(d.region_id) : undefined });
     await refresh(`Добавлено: ${d.name.trim()}`);
   });
   $$('[data-save]').forEach((b) => b.addEventListener('click', async () => {

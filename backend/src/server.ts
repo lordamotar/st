@@ -392,13 +392,23 @@ const refTable = (req: FastifyRequest) => {
   return t;
 };
 
-app.get('/api/refs/:kind', async (req) => q(req, `SELECT id, name, active FROM ${refTable(req)} ORDER BY active DESC, name`));
+// У населённых пунктов есть область: без неё менеджер пункт не увидит
+const isCities = (req: FastifyRequest) => (req.params as any).kind === 'client_cities';
+
+app.get('/api/refs/:kind', async (req) =>
+  q(req, `SELECT id, name, active${isCities(req) ? ', region_id' : ''} FROM ${refTable(req)} ORDER BY active DESC, name`));
 
 app.post('/api/refs/:kind', {
-  schema: { body: { type: 'object', required: ['name'], properties: { name: str } } },
+  schema: { body: { type: 'object', required: ['name'], properties: { name: str, region_id: { type: ['integer', 'null'] } } } },
 }, async (req) => {
-  const name = (req.body as any).name.trim();
+  const b = req.body as any;
+  const name = b.name.trim();
   if (!name) throw httpError(400, 'Укажите название');
+  if (isCities(req)) {
+    if (!b.region_id) throw httpError(400, 'Выберите область');
+    const [row] = await q(req, 'INSERT INTO client_cities (name, region_id) VALUES ($1, $2) RETURNING id', [name, b.region_id]);
+    return row;
+  }
   const [row] = await q(req, `INSERT INTO ${refTable(req)} (name) VALUES ($1) RETURNING id`, [name]);
   return row;
 });
